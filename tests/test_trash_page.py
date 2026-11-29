@@ -86,6 +86,8 @@ def test_scan_is_read_only_exact_and_defaults_to_all_nonempty(application, tmp_p
             if item.vault_root == str(empty)
         )
         assert not page.vault_model.flags(page.vault_model.index(empty_row, 0)) & Qt.ItemFlag.ItemIsUserCheckable
+        assert page.entry_model.rowCount() == 0 and page.entries_panel.isHidden()
+        page.vault_table.clicked.emit(page.vault_model.index(1 - empty_row, 1))
         assert page.entry_model.rowCount() == 1
         assert page.entry_model.rows[0].absolute_path == str(note)
         assert "1 个文件" in page.entry_summary.text()

@@ -23,7 +23,8 @@ import weakref
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, TimeoutError, wait
 from contextlib import ExitStack, nullcontext
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import chain
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -37,6 +38,7 @@ from .paths import (assert_plain_chain, canonical, checked_child, checked_child_
                     validate_roots, validate_state_separation)
 from .store import BaselineStore
 from .source_recheck import SourceRecheck
+from .vault_scope import VaultLayout, path_key
 
 HASH_PROGRESS_INTERVAL = 0.08
 ProgressCallback = Callable[[Progress], None] | None
@@ -552,6 +554,27 @@ class SyncEngine:
         return (bool(plan.context.get("validated"))
                 or (self._execution_candidate is not None and self._execution_candidate() is plan))
 
+    def select_vaults(self, plan: SyncPlan, selected: frozenset[str], *, bound_layout=None) -> SyncPlan:
+        """Narrow only the writes. Preflight and phase barriers keep the original inventories."""
+        observed = plan
+        if bound_layout is not None:
+            # Retain omitted subtrees even if their markers disappear. A newly discovered
+            # vault is its own group and has never been selected by this partial binding.
+            merged = VaultLayout(tuple((dict(bound_layout.names) | dict(plan.vaults.names)).values()))
+            observed = replace(plan, vaults=merged,
+                               source_groups=frozenset(merged.owner(n) for n in plan.context["source_entries"]))
+        keys = observed.group_keys()
+        if bound_layout is not None:
+            keys.add("")
+        if not self.prepared(plan) or not selected or not selected <= keys:
+            raise SyncError("请选择本次预览中的仓库。")
+        if selected == keys and bound_layout is None:
+            return plan
+        narrowed = observed.scoped_plan(selected, available=keys)
+        if self._execution_candidate is not None and self._execution_candidate() is plan:
+            self._execution_candidate = weakref.ref(narrowed)
+        return narrowed
+
     def _check_state_location(self, source: str, target: str) -> None:
         self.state_dir = Path(
             validate_state_separation(self.state_dir, (source, target))
@@ -654,6 +677,8 @@ class SyncEngine:
         try:
             context["source_entries"] = source_entries
             context["target_entries"] = target_entries
+            plan.vaults = VaultLayout.from_entries(chain(source_entries.items(), target_entries.items()))
+            plan.source_groups = frozenset(plan.vaults.owner(n) for n in source_entries)
             context["target_names"] = {_key(path): path for path in target_entries}
             plan.source_empty = not source_entries
             plan.excluded_source_files = len(source_excluded)
@@ -774,7 +799,7 @@ class SyncEngine:
         return self._reverse_plan(forward, cancel=cancel)
 
     def _reverse_plan(self, forward, *, cancel=None, defer_final=False):
-        backward = SyncPlan(forward.target, forward.source)
+        backward = SyncPlan(forward.target, forward.source, vaults=forward.vaults)
         if forward.errors:
             backward.errors = list(forward.errors)
             return forward, backward
@@ -796,6 +821,7 @@ class SyncEngine:
         if not defer_final:
             context["validated"] = True
         backward.context = context
+        backward.source_groups = frozenset(backward.vaults.owner(n) for n in source_entries)
         backward.pair_id = context["pair_id"]
         backward.source_empty = not source_entries
         comparison = {_key(item.relative_path): item for item in forward.items
@@ -1152,6 +1178,15 @@ class SyncEngine:
     @staticmethod
     def _require_target_names(plan: SyncPlan, entries: dict[str, dict]) -> None:
         protected = plan.context.get("protected_target_directories", set())
+        scope = plan.context.get("vault_scope")
+        if scope is not None:
+            # A shared ancestor can retain its target spelling to protect a deselected subtree.
+            names = {path_key(n): n.rpartition("/")[2] for n in entries}
+            for name in plan.context["source_entries"]:
+                if (scope.includes(name, "rename") and not _inside_protected_directory(_key(name), protected)
+                        and names.get(path_key(name)) != name.rpartition("/")[2]):
+                    raise SyncError(f"目标文件名与所选预览不同，请重新分析差异：{name}")
+            return
         for source_name in plan.context["source_entries"]:
             if source_name not in entries and not _inside_protected_directory(_key(source_name), protected):
                 raise SyncError(f"目标文件名的大小写与源端不同，请重新分析差异：{source_name}")

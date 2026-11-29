@@ -20,6 +20,7 @@ from ..models import Progress, SyncCancelled, SyncError
 from ..paths import (assert_plain_chain, canonical, checked_child, checked_child_snapshot,
                      identity, native, snapshot, validate_state_separation, volume_identity)
 from ..reading import ReadScope, hash_stream
+from ..vault_scope import VaultLayout, VaultScope
 from .recovery import require_recovery_clear
 
 
@@ -42,6 +43,19 @@ class ArchivePlan:
     output_state: dict
     source_volume: str
     output_volume: str
+    vaults: VaultLayout = VaultLayout()
+
+    def selected_entries(self, selected):
+        if selected is None:
+            return self.entries
+        keys = self.vaults.groups(e.path for e in self.entries)
+        if not selected or not selected <= keys:
+            raise SyncError("请选择本次打包预览中的仓库。")
+        if keys == selected:
+            return self.entries
+        scope = VaultScope(self.vaults, selected)
+        return tuple(e for e in self.entries if scope.includes(
+            e.path, "mkdir" if e.state["kind"] == "dir" else "add"))
 
     @property
     def files(self):
@@ -205,8 +219,8 @@ class ArchiveEngine:
         source_volume, output_volume = volume_identity(source), volume_identity(output_dir)
         _emit(progress, "scan", "正在读取打包清单")
         raw = _inventory(source, exclude_videos, cancel)
-        if not any(e.state["kind"] == "dir" and Path(e.path).name.casefold() == ".obsidian"
-                   and not e.excluded and ".trash" not in [p.casefold() for p in Path(e.path).parts[:-1]] for e in raw):
+        vaults = VaultLayout.from_entries(((e.path, e.state) for e in raw if not e.excluded), exclude_trash=True)
+        if not vaults.roots:
             raise SyncError("来源中未发现 .obsidian 仓库标记，请选择仓库或仓库集合。")
         rows = []
         total = sum(e.state["size"] for e in raw if not e.excluded)
@@ -220,7 +234,7 @@ class ArchiveEngine:
                 done += entry.state["size"]
             rows.append(ArchiveEntry(entry.path, entry.state, entry.excluded, digest))
         plan = ArchivePlan(source, output, level, bool(exclude_videos), tuple(rows), source_state,
-                           output_state, source_volume, output_volume)
+                           output_state, source_volume, output_volume, vaults)
         self._validate(plan, cancel)
         return plan
 
@@ -236,14 +250,15 @@ class ArchiveEngine:
         if not _same_inventory(plan.entries, _inventory(plan.source, plan.exclude_videos, cancel)):
             raise SyncError("来源清单已改变，请重新预览。")
 
-    def execute(self, plan, *, cancel=None, progress=None):
+    def execute(self, plan, *, selected_vaults=None, cancel=None, progress=None):
         require_recovery_clear(self.state_dir)
         _cancel(cancel)
         self._validate(plan, cancel)
         directory = str(Path(plan.output).parent)
-        files = plan.files
+        entries = plan.selected_entries(selected_vaults)
+        files = tuple(e for e in entries if not e.excluded and e.state["kind"] == "file")
         total_bytes = sum(entry.state["size"] for entry in files)
-        if shutil.disk_usage(native(directory)).free < total_bytes + len(plan.entries) * 512 + 1024 * 1024:
+        if shutil.disk_usage(native(directory)).free < total_bytes + len(entries) * 512 + 1024 * 1024:
             raise SyncError("保存位置可用空间不足；请预留未压缩大小及 ZIP 目录空间。")
         started = time.monotonic()
         temporary = None
@@ -255,7 +270,7 @@ class ArchiveEngine:
             done = 0
             with os.fdopen(descriptor, "w+b") as staged:
                 with zipfile.ZipFile(staged, "w", compression=compression, compresslevel=plan.level or None, allowZip64=True) as archive:
-                    for entry in plan.entries:
+                    for entry in entries:
                         _cancel(cancel)
                         if entry.excluded:
                             continue
@@ -278,7 +293,7 @@ class ArchiveEngine:
             verified_state = snapshot(temporary)
             if identity(verified_state) != temp_identity:
                 raise SyncError("临时压缩包身份改变，已停止校验。")
-            _verify_zip(temporary, plan.entries, cancel, progress)
+            _verify_zip(temporary, entries, cancel, progress)
             # Re-read the source after writing: the archive must still represent the preview.
             reads = ReadScope(plan.source)
             for entry in files:

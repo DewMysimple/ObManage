@@ -138,6 +138,38 @@ def prepare_config_plan(page, operations: list) -> None:
     run_last_operation(page, operations, page._start_analyze)
 
 
+def test_review_selection_limits_session_closes_deployment_and_journal(application, tmp_path, isolated_sessions,
+                                                                      monkeypatch):
+    root, source, target, _ = create_config_fixture(tmp_path)
+    other = root / "另一个仓库"
+    (other / ".obsidian").mkdir(parents=True)
+    (other / ".obsidian/keep").write_bytes(b"independent")
+    original = snapshot_tree(other)
+    page = ComSyncPage(tmp_path / "state", {"root": str(root), "source": str(source)}, str(root),
+                       opened_vault_reader=closed_vault_reader)
+    operations, closes = [], []
+    page.task_requested.connect(operations.append)
+    monkeypatch.setattr(comsync_workflow, "close_target_sessions", lambda paths, **kw: closes.extend(paths))
+    try:
+        run_last_operation(page, operations, page._start_catalog)
+        page.target_model.set_all_checked(True)
+        run_last_operation(page, operations, page._start_analyze)
+        browser = page.vault_preview
+        assert browser.selection == {str(other), str(target)} and browser.current_key is None
+        browser.set_selection(set())
+        assert not page.execute_button.isEnabled() and page.analyze_button.isEnabled()
+        browser.set_selection({str(target)})
+        assert page.execute_button.isEnabled()
+        monkeypatch.setattr(page, "task_confirmation", lambda prompt: pytest.fail("duplicate confirmation"))
+        result = run_last_operation(page, operations, page._start_execute)
+        assert result.success and closes == [str(target)]
+        assert snapshot_tree(other) == original
+        assert snapshot_tree(target / ".obsidian") == snapshot_tree(source / ".obsidian")
+        assert {entry.target_root for entry in page.current_batch.targets} == {str(target)}
+    finally:
+        dispose(page)
+
+
 @pytest.fixture
 def isolated_sessions(monkeypatch):
     monkeypatch.setattr(comsync_workflow, "close_target_sessions", lambda *_args, **_kwargs: ())
@@ -194,6 +226,8 @@ def test_file_preview_complete_clone_copy_and_target_invalidation(
     try:
         prepare_config_plan(page, operations)
 
+        assert page.preview_model.rowCount() == 0
+        page.vault_preview.open_group(str(_target))
         assert {row.action for row in page.preview_model.rows} == {
             "add", "update", "delete", "skip"
         }

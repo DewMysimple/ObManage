@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from .vault_scope import VaultScope
+
 DEFAULT_LOCAL = str(Path.home() / "Desktop" / "Obsidian仓库")
 DEFAULT_PORTABLE = "H:\\ObsidianVault\\Obsidian仓库"
 DIRECTIONS = ("to_portable", "to_local")
@@ -31,6 +33,7 @@ class AppSettings:
     bound_source: str = ""
     bound_target: str = ""
     direction: str = "to_portable"
+    bound_vault_scope: dict | None = None
 
     @property
     def local_path(self) -> str:
@@ -52,6 +55,7 @@ class AppSettings:
             self.schedule_enabled = False
             self.bound_source = ""
             self.bound_target = ""
+            self.bound_vault_scope = None
 
     def set_direction(self, direction: str) -> None:
         self.set_endpoints(self.local_path, self.portable_path, direction)
@@ -201,6 +205,8 @@ class SettingsStore:
         settings.recent_targets = list(dict.fromkeys(settings.recent_targets))[:10]
         if type(settings.schedule_enabled) is not bool:
             raise ValueError("定时开关无效")
+        if settings.bound_vault_scope is not None:
+            VaultScope.from_record(settings.bound_vault_scope)
         if settings.schedule_mode not in ("interval", "daily"):
             raise ValueError("定时模式无效")
         if type(settings.interval_minutes) is not int or not 1 <= settings.interval_minutes <= 10080:

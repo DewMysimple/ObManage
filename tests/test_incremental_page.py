@@ -56,12 +56,16 @@ def test_mixed_directions_execute_without_opening_difference_details(application
     assert all(selector.currentData() == "" for selector in page.source_selectors.values())
     assert not page.execute_button.isEnabled()
     choose(page, "a", "portable")
+    assert page.details_panel.isHidden() and not page.model.rows
+    page.vault_table.cellClicked.emit(0, 1)
     assert "移动硬盘 → 电脑" in page.preview_title.text()
     assert str(local / "A") in page.model.target
     assert str(local / "A") in page.model.index(0, 1).data(Qt.ItemDataRole.ToolTipRole)
     page.confirm_checkbox.setChecked(True)
     choose(page, "b", "local")
     assert not page.confirm_checkbox.isChecked()
+    assert "移动硬盘 → 电脑" in page.preview_title.text()
+    page.vault_table.cellClicked.emit(1, 1)
     assert "电脑 → 移动硬盘" in page.preview_title.text()
     page.confirm_checkbox.setChecked(True)
     window._show_page("statistics")
@@ -74,7 +78,7 @@ def test_mixed_directions_execute_without_opening_difference_details(application
     assert tree(local) == tree(portable)
     assert page.analysis is None
     assert not page.execute_button.isEnabled()
-    assert all("完成" in page.vault_table.item(row, 3).text() for row in (0, 1))
+    assert all("完成" in page.vault_table.item(row, 4).text() for row in (0, 1))
     assert window._persist()
     settings = SettingsStore(window.state_dir).load_document().features["incremental"]
     assert settings == {"local_path": str(local), "portable_path": str(portable)}
@@ -100,6 +104,33 @@ def test_path_changes_and_recovery_gate_revoke_execution(application, prepared):
     assert page.choices == {}
     assert not page.confirm_checkbox.isChecked()
     assert not page.execute_button.isEnabled()
+
+
+def test_unchecked_nested_pair_is_excluded_from_parent_update(application, prepared):
+    from PySide6.QtCore import Qt
+    from test_incremental import vault
+    window, page, local, portable = prepared
+    vault(local, "A/child", {"local.md": b"keep"})
+    vault(portable, "A/child", {"portable.md": b"skip"})
+    page._start_scan()
+    wait_until(application, lambda: not window.busy)
+    assert page.details_panel.isHidden() and not page.model.rows
+    row = next(i for i, p in enumerate(page.analysis.pairs) if p.key == "a/child")
+    assert page.vault_table.item(row, 0).checkState() == Qt.CheckState.Checked
+    choose(page, "a", "portable")
+    page.vault_table.cellClicked.emit(0, 1)
+    assert "随父仓库" in page.vault_table.item(row, 4).text()
+    assert page.model.rows and "已选 2 个仓库" in page.selection_label.text()
+    assert not any(i.relative_path.startswith("child/") for i in page.model.rows)
+    page.vault_table.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
+    assert "本轮跳过" in page.vault_table.item(row, 4).text()
+    assert "已选 1 个仓库" in page.selection_label.text()
+    page.confirm_checkbox.setChecked(True)
+    page.execute_button.click()
+    wait_until(application, lambda: not window.busy)
+    assert page.last_result.status == "success", page.last_result.errors
+    assert (local / "A/child/local.md").read_bytes() == b"keep"
+    assert not (local / "A/child/portable.md").exists()
 
 
 def test_deep_mode_is_explicit_and_invalidates_old_plan(application, prepared):
@@ -167,7 +198,7 @@ def test_stale_preflight_is_zero_write_and_full_diagnostics_are_logged(applicati
     assert "仓库 A" in page.status_label.toolTip()
     assert "note.md" in page.status_label.toolTip()
     assert "大小（字节）" in messages[-1]
-    assert "note.md" in page.vault_table.item(0, 3).toolTip()
+    assert "note.md" in page.vault_table.item(0, 4).toolTip()
     assert messages[-1] in (window.state_dir / "ui.log").read_text(encoding="utf-8")
     assert (tree(local), tree(portable)) == before
     window.resize(*size)
@@ -199,6 +230,7 @@ def test_populated_tables_and_bottom_actions_fit(application, prepared, size):
     analysis = IncrementalEngine(window.state_dir).analyze(str(local), str(portable))
     page._accept_analysis(analysis)
     choose(page, "a", "portable")
+    page.vault_table.cellClicked.emit(0, 1)
     window.resize(*size)
     window.show()
     settle(application)

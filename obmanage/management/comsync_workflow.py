@@ -121,8 +121,21 @@ def _same_preview(previous: DeploymentPlan, current: DeploymentPlan) -> bool:
                     for old, new in zip(previous.targets, current.targets)))
 
 
+def _reviewed_selection(reviewed, request, before):
+    if reviewed is None:
+        return False
+    previous, plan = reviewed
+    wanted = {t.path for t in request.selected_targets}
+    targets = tuple(t for t in previous.selected_targets if t.path in wanted)
+    if (replace(previous, selected_targets=targets, open_after_sync=request.open_after_sync) != request
+            or request.open_after_sync and len(targets) != 1):
+        return False
+    # This projection is used only for comparison. Execution uses a freshly sealed plan.
+    return _same_preview(replace(plan, targets=tuple(t for t in plan.targets if t.target_root in wanted)), before)
+
+
 def synchronize(state_dir, config_path, request: ComSyncRequest, cancel, progress,
-                confirm: Callable[[SyncApproval], bool], *,
+                confirm: Callable[[SyncApproval], bool | frozenset[str]], *,
                 reviewed: tuple[ComSyncRequest, DeploymentPlan] | None = None) -> ComSyncOutcome:
     """Keep the close ledger alive through errors, cancellation and rollback."""
     if progress is None:
@@ -175,10 +188,17 @@ def synchronize(state_dir, config_path, request: ComSyncRequest, cancel, progres
                     request, plan, final_paths, _skip_summary(skip_reasons), tuple(closed)
                 )
                 _check_bindings(request.collection, source, final_writes)
-                already_reviewed = (not closed and reviewed is not None and reviewed[0] == request
-                                    and _same_preview(reviewed[1], before))
-                if not already_reviewed and not confirm(approval):
-                    raise SyncCancelled("已撤销本轮确认。")
+                if closed or not _reviewed_selection(reviewed, request, before):
+                    approved = confirm(approval)
+                    if not approved:
+                        raise SyncCancelled("已撤销本轮确认。")
+                    if isinstance(approved, frozenset):
+                        if not approved <= set(final_paths):
+                            raise DeploymentError("所选仓库超出最终部署预览。")
+                        skip_reasons.update((p, "本轮未勾选") for p in final_paths if p not in approved)
+                        final_writes = tuple(t for t in final_writes if t.path in approved)
+                        final_paths = tuple(t.path for t in final_writes)
+                        plan = engine.writes_only(plan, paths=approved)
                 _check_cancel(cancel)
                 require_recovery_clear(state_dir)
 

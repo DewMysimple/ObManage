@@ -88,6 +88,8 @@ def test_manual_preview_then_sync_and_repeat(application, window, monkeypatch, d
         assert (target / "源端已经删除.md").exists()
     widget.filter_tabs.setCurrentIndex(next(i for i, (_, actions) in enumerate(FILTERS)
                                            if actions == {"delete", "rmdir"}))
+    assert widget.vault_preview.model.rowCount() == 1
+    widget.vault_preview.open_group("")
     assert widget.table.model().rowCount() == 1
     widget.filter_tabs.setCurrentIndex(0)
     preview = Path(__file__).resolve().parents[1] / "artifacts" / "ui-preview-test.png"

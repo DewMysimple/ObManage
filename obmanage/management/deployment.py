@@ -1296,9 +1296,10 @@ class DeploymentEngine:
                     and original_tree.root_snapshot.identity != current_tree.root_snapshot.identity)):
             raise DeploymentError(f"关闭窗口期间，限定目标目录身份已改变：{current.target_path}")
 
-    def writes_only(self, plan: DeploymentPlan) -> DeploymentPlan:
+    def writes_only(self, plan: DeploymentPlan, *, paths: frozenset[str] | None = None) -> DeploymentPlan:
         """Keep the original batch and seal only the components that need a write."""
-        targets = tuple(item for item in plan.targets if item.needs_deploy)
+        targets = tuple(item for item in plan.targets if item.needs_deploy
+                        and (paths is None or item.target_root in paths))
         if len(targets) == len(plan.targets):
             return plan
         self._validate_plan(plan)

@@ -13,6 +13,7 @@ from ..management.desktop_actions import open_baidu
 from .common import FeaturePage, PathPicker, format_bytes, panel
 from .icons import action_icon
 from .controls import DropDownCombo, LevelSpinBox
+from .vault_preview import PreviewGroup, VaultPreview
 
 
 class ArchiveTableModel(QAbstractTableModel):
@@ -21,14 +22,15 @@ class ArchiveTableModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.plan = None
+        self.rows = []
 
-    def set_plan(self, plan):
+    def set_rows(self, rows):
         self.beginResetModel()
-        self.plan = plan
+        self.rows = rows
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() or self.plan is None else len(self.plan.entries)
+        return 0 if parent.isValid() else len(self.rows)
 
     def columnCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else 3
@@ -40,7 +42,7 @@ class ArchiveTableModel(QAbstractTableModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or self.plan is None:
             return None
-        entry = self.plan.entries[index.row()]
+        entry = self.rows[index.row()]
         if role == Qt.ItemDataRole.ToolTipRole:
             return str(Path(self.plan.source) / entry.path)
         if role == Qt.ItemDataRole.DisplayRole:
@@ -159,7 +161,9 @@ class ArchivePage(FeaturePage):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        preview.addWidget(self.table, 1)
+        self.vault_preview = VaultPreview(self.table, self.model.set_rows, size_title="打包大小")
+        self.vault_preview.selection_changed.connect(self._selection_changed)
+        preview.addWidget(self.vault_preview, 1)
         self.output_label = QLabel("")
         self.output_label.setWordWrap(True)
         self.output_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -227,7 +231,8 @@ class ArchivePage(FeaturePage):
         if self._restoring:
             return
         self.plan = None
-        self.model.set_plan(None)
+        self.vault_preview.set_groups({})
+        self.model.plan = None
         self.summary.setText("设置已改变，请重新预览打包清单。")
         self.output_label.clear()
         self.settings_changed.emit()
@@ -239,28 +244,51 @@ class ArchivePage(FeaturePage):
         source, directory = self.source_picker.value, self.output_edit.text().strip()
         filename, level, exclude = self.filename.text().strip(), self.level.value(), self.exclude_videos.isChecked()
         self.plan = None
-        self.model.set_plan(None)
+        self.vault_preview.set_groups({})
+        self.model.plan = None
         self.start_task("preview", lambda cancel, progress: self.engine.analyze(
             source, directory, filename=filename, level=level, exclude_videos=exclude, cancel=cancel, progress=progress))
 
     def execute(self):
-        if self._global_busy or self._external_recovery_pending or self.plan is None:
+        if self._global_busy or self._task_active or self._external_recovery_pending or self.plan is None:
             return
         plan = self.plan
+        selected = self.vault_preview.selection
+        if not selected:
+            return
         self._launch_requested = self._location_mode == "baidu" and self.launch_baidu.isChecked()
         self._client_path = self.client_edit.text().strip()
         if self._launch_requested and not self._client_path:
             self.set_status("请先选择百度网盘客户端，或取消完成后打开。", "warning")
             return
-        self.start_task("archive", lambda cancel, progress: self.engine.execute(plan, cancel=cancel, progress=progress))
+        self.start_task("archive", lambda cancel, progress: self.engine.execute(
+            plan, selected_vaults=selected, cancel=cancel, progress=progress))
+
+    def _selection_changed(self):
+        groups = self.vault_preview.model.groups
+        chosen = [groups[key] for key in self.vault_preview.selection]
+        files = sum(g.counts["archive"] for g in chosen)
+        size = sum(g.size for g in chosen)
+        excluded = sum(g.counts["exclude"] for g in chosen)
+        self.summary.setText(f"打包 {files:,} 个文件 · {format_bytes(size)} · 排除 {excluded:,} 项")
+        self.refresh_actions()
 
     def task_finished(self, status, payload):
         super().task_finished(status, payload)
         if status == "ok" and isinstance(payload, ArchivePlan):
             self.plan = payload
-            self.model.set_plan(payload)
+            self.model.plan = payload
+            groups = {}
+            for entry in payload.entries:
+                key = payload.vaults.owner(entry.path)
+                if key not in groups:
+                    groups[key] = PreviewGroup(key, payload.vaults.label(key, payload.source),
+                                               str(Path(payload.source) / payload.vaults.names.get(key, "")))
+                action = "exclude" if entry.excluded else "directory" if entry.state["kind"] == "dir" else "archive"
+                groups[key].add(entry, action, entry.state["size"] if action == "archive" else 0)
+            self.vault_preview.set_groups(groups)
+            self._selection_changed()
             excluded = [e for e in payload.entries if e.excluded]
-            self.summary.setText(f"打包 {len(payload.files):,} 个文件 · {format_bytes(payload.total_bytes)} · 排除 {len(excluded):,} 项")
             self.output_label.setText("输出：" + payload.output)
             self.output_label.setToolTip(payload.output)
             self.set_status("预览完成，核对清单与输出位置后开始打包。", "success")
@@ -297,5 +325,7 @@ class ArchivePage(FeaturePage):
         self.launch_baidu.setVisible(cloud)
         self.client_widget.setVisible(cloud and self.launch_baidu.isChecked())
         self.preview_button.setEnabled(enabled and bool(self.source_picker.value and self.output_edit.text().strip()))
-        self.execute_button.setEnabled(enabled and self.plan is not None and not self._external_recovery_pending)
+        self.vault_preview.model.editable = enabled and self.plan is not None
+        self.execute_button.setEnabled(enabled and self.plan is not None and bool(self.vault_preview.selection)
+                                      and not self._external_recovery_pending)
         self.open_output.setEnabled(self.result is not None)

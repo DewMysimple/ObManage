@@ -73,6 +73,53 @@ def test_single_save_skips_unrelated_files_and_directories(pair, monkeypatch):
     assert (pair.dst / "笔记/a.md").read_bytes() == b"one saved version"
 
 
+def test_bound_vault_selection_applies_to_named_full_and_delayed_deletes(pair, monkeypatch):
+    for root in (pair.src, pair.dst):
+        for name in ("group/work", "group/work/nested", "group/other"):
+            (root / name / ".obsidian").mkdir(parents=True)
+            (root / name / "note.md").write_bytes(b"source" if root == pair.src else b"original")
+    (pair.src / "group/work/remove.md").write_bytes(b"delete later")
+    pair.enable(lambda plan: frozenset({"group/work"}))
+    for name in ("group/work/nested", "group/other"):
+        assert (pair.dst / name / "note.md").read_bytes() == b"original"
+        (pair.src / name / "note.md").write_bytes(b"later")
+        assert not pair.run(name + "/note.md").changed
+    (pair.src / "group/work/note.md").write_bytes(b"selected")
+    (pair.src / "group/work/remove.md").unlink()
+    monkeypatch.setattr(live, "DELETE_DELAY", 0)
+    assert not pair.run("group/work/remove.md").issues
+    assert not pair.run().issues
+    assert (pair.dst / "group/work/note.md").read_bytes() == b"selected"
+    assert not (pair.dst / "group/work/remove.md").exists()
+    assert (pair.dst / "group/work/nested/note.md").read_bytes() == b"original"
+    assert (pair.dst / "group/other/note.md").read_bytes() == b"original"
+
+
+def test_partial_binding_protects_new_nested_vault_even_when_only_a_file_is_notified(pair):
+    directory = pair.src / "work/notes"
+    (pair.src / "work/.obsidian").mkdir(parents=True)
+    directory.mkdir()
+    (directory / "record").write_bytes(b"agreed")
+    pair.enable(lambda plan: frozenset({"work"}))
+    (directory / ".obsidian").mkdir()
+    (directory / "record").write_bytes(b"independent vault")
+    assert not pair.run("work/notes/record").changed
+    (directory / ".obsidian").rmdir()
+    assert not pair.run().changed
+    assert (pair.dst / "work/notes/record").read_bytes() == b"agreed"
+
+
+def test_shared_parent_does_not_mask_an_empty_bound_source(pair, monkeypatch):
+    marker = pair.src / "collection/work/.obsidian"
+    marker.mkdir(parents=True)
+    pair.enable(lambda plan: frozenset({"collection/work"}))
+    marker.rmdir()
+    marker.parent.rmdir()
+    monkeypatch.setattr(live, "DELETE_DELAY", 0)
+    assert "有效来源为空" in pair.run().issues[""]
+    assert (pair.dst / "collection/work/.obsidian").is_dir()
+
+
 @pytest.mark.parametrize("foreign", ["edit", "delete", "add"])
 def test_foreign_target_preserved_while_another_save_completes(pair, foreign):
     file = pair.src / "冲突.md"

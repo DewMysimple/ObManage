@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import asdict
+from itertools import chain
 from pathlib import Path
 from threading import Event
 
@@ -22,6 +23,7 @@ if __name__ == "__main__":
 
 from obmanage.management.catalog import discover_vaults
 from obmanage.paths import native
+from obmanage.vault_scope import VaultLayout
 from tools.benchmark_readonly_paths import BoundaryError, Protection, system_temp
 from tools.benchmark_sandbox import sandbox
 from tools.benchmark_scanning import ROOT, api, memory_sample, observations, reference_package, volume_info
@@ -63,6 +65,14 @@ def _shape(result, mode):
             if plan is not None:
                 plan.pop("created_at")
                 context = plan["context"]
+                # Older revisions expose the same grouping inputs in their paired inventories.
+                if "vaults" not in plan:
+                    src = context.get("source_entries", {})
+                    layout = VaultLayout.from_entries(chain(src.items(), context.get("target_entries", {}).items()))
+                    plan.update(vaults=asdict(layout), source_groups={layout.owner(n) for n in src}, selected_vaults=None)
+                plan["source_groups"] = sorted(plan["source_groups"])
+                if plan["selected_vaults"] is not None:
+                    plan["selected_vaults"] = sorted(plan["selected_vaults"])
                 if "protected_target_directories" in context:
                     context["protected_target_directories"] = sorted(context["protected_target_directories"])
     return shape

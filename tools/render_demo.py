@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from obmanage.pages.vault_chooser import VaultSourceDialog
 from obmanage.pages.registry import FEATURES
 from obmanage.settings import AppSettings, SettingsStore
 from obmanage.ui import MainWindow
+from obmanage.vault_scope import VaultLayout
 
 
 def main() -> None:
@@ -50,7 +52,7 @@ def main() -> None:
     app.setFont(QFont("Microsoft YaHei UI", 10))
     with tempfile.TemporaryDirectory(prefix="obmanage-demo-") as temporary:
         settings = AppSettings()
-        settings.set_endpoints(r"C:\Obsidian\日常仓库", r"H:\ObsidianVault\日常仓库", "to_local")
+        settings.set_endpoints(r"C:\Obsidian\仓库集合", r"H:\ObsidianVault\仓库集合", "to_local")
         SettingsStore(temporary).save(settings)
         window = MainWindow(Path(temporary))
         window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, not args.maximized)
@@ -71,8 +73,13 @@ def main() -> None:
               for index in range(1250)],
             PlanItem("skip", "视频/旅行记录.mp4", 2_800_000_000, "两端与上次校验记录一致"),
         ]
+        layout = VaultLayout(("工作笔记", "学习资料", "个人日记"))
+        by_folder = {"日记": "个人日记", "视频": "个人日记", "收集箱": "个人日记",
+                     "附件": "学习资料", "学习笔记": "学习资料", "知识库": "学习资料"}
+        items = [replace(item, relative_path=by_folder.get(item.relative_path.split("/")[0], "工作笔记")
+                         + "/" + item.relative_path) for item in items]
         if args.page == "mirror":
-            window._accept_plan(SyncPlan(settings.source, settings.target, items), scheduled=False)
+            window._accept_plan(SyncPlan(settings.source, settings.target, items, vaults=layout), scheduled=False)
         elif args.page == "incremental":
             page = window.pages["incremental"]
             local, portable = r"C:\Obsidian\仓库集合", r"H:\ObsidianVault\仓库集合"
@@ -96,7 +103,6 @@ def main() -> None:
             for key, side in (("a", "portable"), ("b", "local")):
                 selector = page.source_selectors[key]
                 selector.setCurrentIndex(selector.findData(side))
-            page.vault_table.selectRow(0)
             window._show_page(args.page, persist=False)
         elif args.page == "vault_backup":
             page = window.pages["vault_backup"]
@@ -108,9 +114,9 @@ def main() -> None:
                 item for item in items if not item.relative_path.casefold().endswith(".mp4")
             ]
             backup_items.extend((
-                PlanItem("exclude", "视频/旅行记录.mp4", 2_800_000_000,
+                PlanItem("exclude", "个人日记/视频/旅行记录.mp4", 2_800_000_000,
                          "视频已排除；两端现有文件均保持原样，不比较内容"),
-                PlanItem("exclude", "视频/课程录像.mkv", 4_600_000_000,
+                PlanItem("exclude", "学习资料/视频/课程录像.mkv", 4_600_000_000,
                          "来源视频已排除，不会复制到目标"),
             ))
             page._accept_plan(SyncPlan(
@@ -118,6 +124,7 @@ def main() -> None:
                 target,
                 backup_items,
                 mode=SYNC_MODE_NO_VIDEO,
+                vaults=layout,
                 excluded_source_files=2,
                 excluded_source_bytes=7_400_000_000,
                 excluded_target_files=1,
@@ -178,7 +185,7 @@ def main() -> None:
                 chooser.show()
         elif args.page == "archive":
             page = window.pages[args.page]
-            page.source_picker.set_value(r"C:\Obsidian\知识仓库")
+            page.source_picker.set_value(r"C:\Obsidian\仓库集合")
             page.destination_mode.setCurrentIndex(1)
             page.output_edit.setText(r"H:\BaiduSyncdisk\仓库归档")
             page.launch_baidu.setChecked(True)
@@ -191,8 +198,9 @@ def main() -> None:
                 ("附件/阅读资料.pdf", "file", 1820000, ""), ("附件/封面.png", "file", 480000, ""),
                 ("归档/空目录", "dir", 0, ""), ("视频/课程.mp4", "file", 2800000000, "视频"),
             ))
+            rows = tuple(replace(entry, path=f"{name}/{entry.path}") for name in layout.roots for entry in rows)
             page.task_finished("ok", ArchivePlan(page.source_picker.value,
-                r"H:\BaiduSyncdisk\仓库归档\知识仓库_20260927_180000.zip", 6, True, rows, {}, {}, "", ""))
+                r"H:\BaiduSyncdisk\仓库归档\仓库集合_20261129_180000.zip", 6, True, rows, {}, {}, "", "", layout))
             window._show_page(args.page, persist=False)
         else:
             window._show_page(args.page, persist=False)
@@ -229,10 +237,11 @@ def main() -> None:
             capture = dialog
         assert capture.grab().save(str(args.output)), "Could not save demo screenshot"
         table = (
-            window.table
+            window.vault_preview.table
             if args.page == "mirror"
-            else window.pages[args.page].table
-            if args.page in {"vault_backup", "incremental"}
+            else window.pages[args.page].vault_table if args.page == "incremental"
+            else window.pages[args.page].vault_preview.table
+            if args.page in {"vault_backup", "comsync", "archive"}
             else None
         )
         details = (

@@ -10,6 +10,7 @@ from .engine import SYNC_MODE_NO_VIDEO, SyncEngine
 from .management.recovery import require_recovery_clear
 from .models import Progress, SyncCancelled, SyncError, SyncPlan, SyncResult
 from .paths import validate_root_pair, validate_roots
+from .vault_scope import VaultScope
 
 
 class SyncIntent(Enum):
@@ -28,6 +29,8 @@ class SyncRequest:
     intent: SyncIntent
     deep: bool = False
     reviewed_plan: SyncPlan | None = field(default=None, repr=False, compare=False)
+    selected_vaults: frozenset[str] | None = None
+    scheduled_scope: VaultScope | None = None
 
 
 def sync_input_error(source: str, target: str) -> str:
@@ -38,8 +41,13 @@ def sync_input_error(source: str, target: str) -> str:
     return ""
 
 
-def would_empty_target(plan: SyncPlan) -> bool:
-    return plan.source_empty and any(item.action in {"delete", "rmdir"} for item in plan.items)
+def would_empty_target(plan: SyncPlan, *, counts=None, selected=None) -> bool:
+    source_empty = plan.source_empty if selected is None else plan.source_groups.isdisjoint(selected)
+    if not source_empty:
+        return False
+    if counts is not None:
+        return bool(counts["delete"] or counts["rmdir"])
+    return any(item.action in {"delete", "rmdir"} for item in plan.items)
 
 
 def preview_copy(plan: SyncPlan) -> SyncPlan:
@@ -54,10 +62,16 @@ def run_sync(
     cancel: Event,
     progress: Callable[[Progress], None],
     *,
-    confirm: Callable[[SyncPlan], bool] | None = None,
+    confirm: Callable[[SyncPlan], bool | frozenset[str]] | None = None,
     executing: Callable[[SyncPlan], None] | None = None,
 ) -> SyncPlan | SyncResult:
     plan = request.reviewed_plan
+    if request.scheduled_scope is not None and request.intent is not SyncIntent.SCHEDULED:
+        raise SyncError("定时仓库绑定只适用于定时镜像。")
+    if request.selected_vaults is not None:
+        if plan is None or request.intent is not SyncIntent.MANUAL or not engine.prepared(plan):
+            raise SyncError("仓库选择需要本轮有效预览。")
+        plan = engine.select_vaults(plan, request.selected_vaults)
     if request.intent is not SyncIntent.PREVIEW and (
             plan is None or not plan.has_changes or would_empty_target(plan)):
         # Long analysis and a possible dialog each precede a second recovery check.
@@ -68,6 +82,11 @@ def run_sync(
                               for_execution=request.intent is not SyncIntent.PREVIEW,
                               for_review=request.intent is SyncIntent.PREVIEW,
                               cancel=cancel, progress=progress)
+        if request.scheduled_scope is not None and plan.can_select_vaults:
+            scope = request.scheduled_scope
+            plan = engine.select_vaults(plan, scope.selected, bound_layout=scope.layout)
+            if not plan.has_changes and not plan.context.get("validated"):
+                engine.validate_plan(plan, cancel=cancel, progress=progress)
     else:
         if (request.intent is not SyncIntent.MANUAL or request.deep or plan.mode != request.mode
                 or not engine.prepared(plan) or not plan.can_execute):
@@ -82,14 +101,24 @@ def run_sync(
             engine.validate_plan(plan, cancel=cancel, progress=progress)
     if cancel.is_set():
         raise SyncCancelled()
-    if request.intent is SyncIntent.PREVIEW or not plan.can_execute or not plan.has_changes:
+    can_choose = (request.intent is SyncIntent.MANUAL and request.reviewed_plan is None and plan.can_select_vaults)
+    if request.intent is SyncIntent.PREVIEW or not (plan.can_execute or can_choose) or not plan.has_changes:
         return plan
     allow_empty = would_empty_target(plan)
     if request.intent is SyncIntent.SCHEDULED and allow_empty:
         return plan
     if request.intent is SyncIntent.MANUAL and (request.reviewed_plan is None or allow_empty):
-        if confirm is None or not confirm(plan):
+        approved = confirm(plan) if confirm is not None else False
+        if not approved:
             raise SyncCancelled()
+        if isinstance(approved, frozenset):
+            plan = engine.select_vaults(plan, approved)
+            allow_empty = would_empty_target(plan)
+            if not plan.can_execute:
+                return plan
+            if not plan.has_changes:
+                engine.validate_plan(plan, cancel=cancel, progress=progress)
+                return plan
     if cancel.is_set():
         raise SyncCancelled()
     require_recovery_clear(engine.state_dir)
@@ -98,11 +127,12 @@ def run_sync(
     return engine.execute(plan, allow_empty=allow_empty, cancel=cancel, progress=progress)
 
 
-def confirmation_text(request: SyncRequest, plan: SyncPlan) -> tuple[str, str, str, str]:
+def confirmation_text(request: SyncRequest, plan: SyncPlan, *, counts=None,
+                      selected=None) -> tuple[str, str, str, str]:
     """Format the exact direction, paths and effects of the prepared plan."""
     backup = request.mode == SYNC_MODE_NO_VIDEO
-    empty = would_empty_target(plan)
-    if empty:
+    counts = plan.counts if counts is None else counts
+    if would_empty_target(plan, counts=counts, selected=selected):
         title = "排除视频后来源为空" if backup else "来源仓库为空"
         approve = "确认清空非视频内容" if backup else "确认清空目标"
         warning = (
@@ -113,16 +143,17 @@ def confirmation_text(request: SyncRequest, plan: SyncPlan) -> tuple[str, str, s
         title = "确认本轮仓库备份" if backup else "确认本轮仓库镜像"
         approve = "确认备份" if backup else "确认同步"
         warning = ""
-    counts = plan.counts
     scope = "视频保持原样。" if backup else ""
     summary = (
-        f"{request.source_name} → {request.target_name} · 1 个目标\n"
+        f"{request.source_name} → {request.target_name}\n"
         f"新增 {counts['add'] + counts['mkdir']:,} 项 · "
         f"更新 {counts['update'] + counts['rename']:,} 项 · "
         f"删除 {counts['delete'] + counts['rmdir']:,} 项\n"
         f"来源只读取。{scope}本轮保持 Obsidian 窗口原状。"
     )
     if warning:
+        if plan.selected_vaults is not None or selected is not None:
+            warning = "所选范围的有效来源为空，继续会清除这些目标中的预览内容。"
         summary = f"{warning}\n\n{summary}"
     details = f"来源 · {request.source_name}\n{plan.source}\n\n目标 · {request.target_name}\n{plan.target}"
     return title, summary, details, approve

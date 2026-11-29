@@ -76,12 +76,31 @@ class IncrementalResult:
     errors: list[str] = field(default_factory=list)
 
 
-def selected_plans(analysis: IncrementalAnalysis, choices: Mapping[str, str]) -> list[tuple[VaultPair, SyncPlan]]:
+def exclude_nested(pair, plan, excluded):
+    prefix = "" if pair.key == "." else pair.key + "/"
+    children = {name[len(prefix):] for name in excluded if name != pair.key and name.startswith(prefix)}
+    if not children:
+        return plan
+    if not children <= {name.casefold() for name in plan.vaults.names}:
+        raise SyncError(f"{pair.relative_path}：嵌套仓库边界与预览不一致，请重新扫描。")
+    def included(key):
+        name = key.casefold()
+        while name:
+            if name in children:
+                return False
+            name = name.rpartition("/")[0]
+        return True
+    selected = frozenset(key for key in plan.group_keys() if included(key))
+    return plan.scoped_plan(selected)
+
+
+def selected_plans(analysis: IncrementalAnalysis, choices: Mapping[str, str], *,
+                   excluded=frozenset()) -> list[tuple[VaultPair, SyncPlan]]:
     """Resolve only explicit choices and reject overlapping write/read scopes."""
     if analysis.issues:
         raise SyncError("扫描不完整，请先处理扫描问题后重新分析。")
     pairs = {pair.key: pair for pair in analysis.pairs}
-    if not choices or not set(choices) <= pairs.keys():
+    if not choices or not set(choices) <= pairs.keys() or not excluded <= pairs.keys() or excluded.intersection(choices):
         raise SyncError("请选择当前预览中的仓库来源。")
     selected: list[tuple[VaultPair, SyncPlan]] = []
     for key, source in choices.items():
@@ -94,6 +113,9 @@ def selected_plans(analysis: IncrementalAnalysis, choices: Mapping[str, str]) ->
                     else (pair.portable_path, pair.local_path))
         if (plan.source, plan.target) != expected or plan.mode != "mirror":
             raise SyncError("仓库来源或目标与预览不一致，请重新分析。")
+        plan = exclude_nested(pair, plan, excluded)
+        if not plan.has_changes:
+            raise SyncError(f"{pair.relative_path}：勾选范围内没有需要执行的差异。")
         selected.append((pair, plan))
     scopes = [(os.path.normcase(canonical(path)), pair.relative_path)
               for pair, plan in selected for path in (plan.source, plan.target)]
@@ -300,6 +322,7 @@ class IncrementalEngine:
             raise SyncError("存在待处理旧版回收站批次，已阻止仓库增量写入。")
 
     def execute(self, analysis: IncrementalAnalysis, choices: Mapping[str, str], *,
+                excluded=frozenset(),
                 allow_empty: bool = False, create_only: bool = False, cancel: threading.Event | None = None,
                 progress: ProgressCallback = None) -> IncrementalResult:
         result = IncrementalResult()
@@ -308,7 +331,7 @@ class IncrementalEngine:
             return result
         try:
             choices = dict(choices)
-            selected = selected_plans(analysis, choices)
+            selected = selected_plans(analysis, choices, excluded=excluded)
             if create_only:
                 if allow_empty or set(choices.values()) != {"local"}:
                     raise SyncError("首次复制只允许电脑端作为来源。")

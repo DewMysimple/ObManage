@@ -11,10 +11,7 @@ from pathlib import Path
 
 from .models import SyncError
 from .paths import canonical, lexical_child_path, native
-
-
-def path_key(name: str) -> str:
-    return os.path.normcase(name).replace("\\", "/")
+from .vault_scope import path_key
 
 
 @dataclass(frozen=True)
@@ -80,6 +77,13 @@ class RealtimeStore:
         if row is None:
             raise SyncError("找不到此实时同步的绑定记录，请暂停后重新核对位置。")
         return json.loads(row[0])
+
+    def remember_scope(self, token, mode, scope):
+        roots = self.roots(token, mode)
+        roots["vault_scope"] = scope.record()
+        with self.db:
+            self.db.execute("UPDATE bindings SET roots=? WHERE token=? AND mode=?",
+                            (json.dumps(roots), token, mode))
 
     def records(self, token, scopes):
         select = "SELECT path,source_name,target_name,source,target,digest FROM agreed WHERE token=?"

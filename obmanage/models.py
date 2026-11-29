@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from .vault_scope import VaultLayout, VaultScope
 
 
 class SyncError(Exception):
@@ -37,6 +39,30 @@ class SyncPlan:
     excluded_source_bytes: int = 0
     excluded_target_files: int = 0
     excluded_target_bytes: int = 0
+    vaults: VaultLayout = field(default_factory=VaultLayout)
+    selected_vaults: frozenset[str] | None = None
+    source_groups: frozenset[str] = field(default_factory=frozenset, repr=False)
+
+    def group_keys(self):
+        if self.selected_vaults is not None:
+            return self.selected_vaults
+        return self.vaults.groups(item.relative_path for item in self.items)
+
+    def selection_view(self, selected):
+        scope = VaultScope(self.vaults, selected)
+        items = [item for item in self.items if scope.includes(item.relative_path, item.action)]
+        omitted_errors = {f"{i.relative_path}：{i.reason}" for i in self.items
+                          if i.action == "error" and i.relative_path and not scope.owns(i.relative_path)}
+        return replace(self, items=items, selected_vaults=selected, context={},
+                       errors=[e for e in self.errors if e not in omitted_errors],
+                       source_empty=self.source_groups.isdisjoint(selected))
+
+    def scoped_plan(self, selected, *, available=None):
+        if not selected or not selected <= (self.group_keys() if available is None else available):
+            raise SyncError("请选择本次预览中的仓库。")
+        narrowed = self.selection_view(selected)
+        narrowed.context = dict(self.context, vault_scope=VaultScope(self.vaults, selected))
+        return narrowed
 
     @property
     def counts(self) -> dict[str, int]:
@@ -55,6 +81,14 @@ class SyncPlan:
     @property
     def can_execute(self) -> bool:
         return not self.errors and not any(item.action == "error" for item in self.items)
+
+    @property
+    def can_select_vaults(self) -> bool:
+        if self.can_execute:
+            return True
+        issues = [i for i in self.items if i.action == "error"]
+        return (bool(issues) and all(i.relative_path for i in issues)
+                and set(self.errors) == {f"{i.relative_path}：{i.reason}" for i in issues})
 
 
 @dataclass

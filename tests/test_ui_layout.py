@@ -19,6 +19,7 @@ from obmanage.management.models import (
     VaultInfo,
 )
 from obmanage.pages.distribution import DeploymentPreviewRow
+from obmanage.pages.vault_preview import PreviewGroup
 from obmanage.pages.vault_chooser import VaultSourceDialog
 from obmanage.pages.common import PathPicker
 from obmanage.management.deployment import (
@@ -126,6 +127,8 @@ def preview_window(application, tmp_path):
     ]
     source, target = widget._paths()
     widget._accept_plan(SyncPlan(source, target, items), scheduled=False)
+    assert widget.vault_preview.current_key is None
+    widget.vault_preview.open_group("")
     widget.show()
     settle(application)
     yield widget
@@ -175,6 +178,7 @@ def test_columns_fill_regular_laptop_and_full_screen_windows(application, previe
     select_filter(widget, {"error"})
     settle(application)
     select_filter(widget, None)
+    widget.vault_preview.open_group("")
     settle(application)
     assert_table_fills_width(widget)
 
@@ -350,10 +354,13 @@ def test_obsidian_tables_and_source_chooser_keep_long_paths_accessible(applicati
     vault = VaultInfo(prefix + "知识仓库", "知识仓库" * 20)
     catalog = VaultCatalogResult((vault,))
     page._accept_catalog(catalog)
-    page.preview_model.set_rows((DeploymentPreviewRow(
+    group = PreviewGroup(vault.path, vault.name, vault.path)
+    group.add(DeploymentPreviewRow(
         "delete", "obsidian", vault.name, vault.path,
         vault.path + "\\.obsidian\\snippets\\old.css", 150, "来源不存在",
-    ),))
+    ), "delete")
+    page.vault_preview.set_groups({vault.path: group})
+    page.vault_preview.open_group(vault.path)
     page.preview_empty.hide()
     window.resize(*size)
     window._show_page("comsync", persist=False)

@@ -1,0 +1,113 @@
+"""Drive repository drill-down, checkboxes and the actual Qt execution buttons."""
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+import pytest
+
+from obmanage.settings import SettingsStore
+from test_incremental import vault
+from test_realtime_page import app, shell
+from test_ui import pump_until, wait_for_confirmation
+
+
+def click_group(browser, key, *, checkbox=False):
+    table = browser.table
+    row = next(i for i, group in enumerate(browser.model.visible) if group.key == key)
+    index = browser.model.index(row, 0 if checkbox else 1)
+    table.scrollTo(index)
+    rect = table.visualRect(index)
+    pos = QPoint(rect.left() + 10, rect.center().y()) if checkbox else rect.center()
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+
+
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+@pytest.mark.parametrize("direction", ["to_local", "to_portable"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_select_from_vault_overview_and_apply_only_checked(app, shell, key, direction, direct):
+    window, local, mirror, backup = shell
+    window._show_page(key)
+    mirror_page = key == "mirror"
+    page = window if mirror_page else window.pages[key]
+    portable = mirror if mirror_page else backup
+    src, dst = (local, portable) if direction == "to_portable" else (portable, local)
+    for name in ("one", "two"):
+        vault(src, name, {"note.md": b"selected"})
+        vault(dst, name, {"old.md": b"target"})
+    page.set_direction(direction)
+    execute = page.sync_button if mirror_page else page.execute_button
+    if direct:
+        execute.click()
+        dialog = wait_for_confirmation(app, window)
+        browser = dialog.review
+        button = dialog.approve
+    else:
+        page.deep_button.click()
+        pump_until(app, lambda: not window.busy)
+        browser = page.vault_preview
+        button = execute
+    assert browser.current_key is None and browser.table.isVisible()
+    assert browser.selection == browser.model.groups.keys() and browser.model.rowCount() == 3
+    click_group(browser, "two", checkbox=True)
+    assert browser.current_key is None and "two" not in browser.selection
+    click_group(browser, "one")
+    assert browser.current_key == "one" and not browser.table.isVisible()
+    model = browser.stack.currentWidget().model()
+    assert model.rowCount() and all("one" in model.index(row, 1).data() for row in range(model.rowCount()))
+    browser.back.click()
+    if not direct:
+        page.filter_tabs.setCurrentIndex(next(i for i in range(page.filter_tabs.count())
+                                             if page.filter_tabs.tabText(i).startswith("删除")))
+        assert "two" not in browser.selection
+        page.filter_tabs.setCurrentIndex(0)
+    for name in ("", "one"):
+        click_group(browser, name, checkbox=True)
+    assert not browser.selection and not button.isEnabled()
+    click_group(browser, "one", checkbox=True)
+    assert button.isEnabled()
+    button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.last_result.status == "success", page.last_result.errors
+    assert (dst / "one/note.md").read_bytes() == b"selected"
+    assert not (dst / "one/old.md").exists()
+    assert not (dst / "two/note.md").exists() and (dst / "two/old.md").read_bytes() == b"target"
+    assert (local / "note.md").read_text() == "initial" and not (portable / "note.md").exists()
+
+
+def test_checked_scope_is_frozen_when_enabling_timer(app, shell):
+    window, local, target, _ = shell
+    for name in ("one", "two"):
+        vault(local, name, {"note": b"new"})
+    window.set_direction("to_portable")
+    window.analyze()
+    pump_until(app, lambda: not window.busy)
+    click_group(window.vault_preview, "two", checkbox=True)
+    window.schedule_toggle.setChecked(True)
+    saved = SettingsStore(window.state_dir).load()
+    assert set(saved.bound_vault_scope["selected"]) == {"", "one"}
+    window.analyze(scheduled=True)
+    pump_until(app, lambda: not window.busy)
+    assert window.last_result.status == "success" and (target / "one/note").exists()
+    assert not (target / "two").exists()
+    window.pause_schedule()
+    assert SettingsStore(window.state_dir).load().bound_vault_scope is None
+
+
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+def test_live_enrollment_keeps_reviewed_selection(app, shell, key):
+    window, local, mirror, backup = shell
+    target = mirror if key == "mirror" else backup
+    window._show_page(key)
+    page = window if key == "mirror" else window.pages[key]
+    page.set_direction("to_portable")
+    for name in ("one", "two"):
+        vault(local, name, {"note": b"initial"})
+    page.deep_button.click()
+    pump_until(app, lambda: not window.busy)
+    click_group(page.vault_preview, "two", checkbox=True)
+    panel = window.live_panels[key]
+    panel.toggle.click()
+    dialog = wait_for_confirmation(app, window)
+    assert dialog.review.selection == {"", "one"}
+    dialog.approve.click()
+    pump_until(app, lambda: not window.busy)
+    assert panel.enabled and (target / "one/note").read_bytes() == b"initial"
+    assert not (target / "two").exists()

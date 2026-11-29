@@ -14,7 +14,7 @@ from ..paths import canonical, identity, native, snapshot
 from ..realtime import automatic_overlap, enable_realtime, portable_path, reconcile
 from ..realtime_store import RealtimeStore
 from ..realtime_watch import DirectoryWatch
-from ..sync_workflow import SyncIntent, SyncRequest, confirmation_text, sync_input_error
+from ..sync_workflow import SyncIntent, SyncRequest, confirmation_text, preview_copy, sync_input_error
 from ..tasking import ConfirmableOperation, TaskConfirmation
 
 
@@ -204,11 +204,13 @@ class RealtimePanel(QFrame):
         if error:
             self.set_status(error)
             return
+        owner = host if self.page_key == "mirror" else host.pages[self.page_key]
         if self.direction() != "to_portable":
-            owner = host if self.page_key == "mirror" else host.pages[self.page_key]
             owner.set_direction("to_portable")
+        initial = owner.vault_preview.partial_selection if owner._reviewed_plan is not None else None
         self._previous_config = dict(self.config)
-        resume = self.matches_paths() and bool(self.config.get("token")) and not rebind
+        resume = (self.matches_paths() and bool(self.config.get("token"))
+                  and not rebind and owner._reviewed_plan is None)
         self.config.update(source=source, target=target)
         self.issues.clear()
         self.status = ""
@@ -236,12 +238,8 @@ class RealtimePanel(QFrame):
             def confirm(plan):
                 req = SyncRequest(source, target, "本机", "移动硬盘", self.mode, SyncIntent.MANUAL)
                 _, summary, details, approve = confirmation_text(req, plan)
-                labels = {"add": "新增", "mkdir": "建目录", "rename": "改名", "update": "更新",
-                          "delete": "删除", "rmdir": "删除目录"}
-                changes = [f"{labels[i.action]}  {i.relative_path}" for i in plan.items if i.action in labels]
-                return ask(TaskConfirmation("开启实时同步", summary + "\n之后自动同步本机已保存的变化。",
-                                            "\n".join([details, *changes]),
-                                            ("开启并" + approve if plan.source_empty and changes else "开启实时同步")))
+                return ask(TaskConfirmation("开启实时同步", summary, details, approve,
+                                            payload=preview_copy(plan), initial_selection=initial))
             return enable_realtime(host.state_dir, source, target, self.mode, cancel, progress, confirm,
                                    automatic=automatic)
 

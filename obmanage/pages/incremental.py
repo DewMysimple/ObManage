@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +12,16 @@ from PySide6.QtWidgets import (
 )
 
 from ..management.incremental import (
-    IncrementalAnalysis, IncrementalEngine, IncrementalResult, selected_plans,
+    IncrementalAnalysis, IncrementalEngine, IncrementalResult, exclude_nested, selected_plans,
 )
 from ..models import SyncError
 from .backup import BackupPlanTableModel, BackupPlanTableView
+from .vault_preview import VaultCheckDelegate
 from .common import FeaturePage, PathPicker, format_bytes, panel
+
+
+def _own_changes(plan):
+    return (item for item in plan.items if item.action != "skip" and not plan.vaults.owner(item.relative_path))
 
 
 class IncrementalPage(FeaturePage):
@@ -31,6 +37,8 @@ class IncrementalPage(FeaturePage):
         self.analysis: IncrementalAnalysis | None = None
         self.last_result: IncrementalResult | None = None
         self.choices: dict[str, str] = {}
+        self.excluded: set[str] = set()
+        self.detail_row = -1
         self.source_selectors: dict[str, QComboBox] = {}
         _, inputs = panel(self.body)
         local = settings.get("local_path", default_local)
@@ -56,8 +64,9 @@ class IncrementalPage(FeaturePage):
         self.summary_label = QLabel("选择两端集合目录后扫描；程序不判断哪一端更新。")
         self.summary_label.setWordWrap(True)
         vaults.addWidget(self.summary_label)
-        self.vault_table = QTableWidget(0, 4)
-        self.vault_table.setHorizontalHeaderLabels(("对应仓库", "差异（文件与目录）", "本轮来源", "状态"))
+        self.vault_table = QTableWidget(0, 5)
+        self.vault_table.setHorizontalHeaderLabels(("选择", "对应仓库", "差异（文件与目录）", "本轮来源", "状态"))
+        self.vault_table.setItemDelegateForColumn(0, VaultCheckDelegate(self.vault_table))
         self.vault_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.vault_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.vault_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -68,10 +77,12 @@ class IncrementalPage(FeaturePage):
         self.vault_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         header = self.vault_table.horizontalHeader()
         header.setMinimumSectionSize(40)
-        for column in (0, 1, 3):
+        for column in (1, 2, 4):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(2, 158)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(0, 50)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(3, 138)
         vaults.addWidget(self.vault_table, 1)
         self.issues_label = QLabel()
         self.issues_label.setWordWrap(True)
@@ -80,10 +91,16 @@ class IncrementalPage(FeaturePage):
         self.issues_label.hide()
         vaults.addWidget(self.issues_label)
 
-        _, details = panel(self.body)
+        self.details_panel, details = panel(self.body)
+        self.details_panel.hide()
         self.preview_title = QLabel("选中仓库，可分别查看两种来源方案的影响")
         self.preview_title.setWordWrap(True)
-        details.addWidget(self.preview_title)
+        detail_header = QHBoxLayout()
+        detail_header.addWidget(self.preview_title, 1)
+        collapse = QPushButton("收起明细")
+        collapse.clicked.connect(self._close_details)
+        detail_header.addWidget(collapse)
+        details.addLayout(detail_header)
         self.preview_tabs = QTabBar()
         self.preview_tabs.addTab("方案：电脑为源")
         self.preview_tabs.addTab("方案：移动硬盘为源")
@@ -98,7 +115,7 @@ class IncrementalPage(FeaturePage):
         details.addWidget(self.table, 1)
 
         _, footer = panel(self.body)
-        self.selection_label = QLabel("请选择来源；所选仓库范围包含其嵌套子仓库。")
+        self.selection_label = QLabel("请为本轮要执行的仓库选择来源。")
         self.selection_label.setWordWrap(True)
         footer.addWidget(self.selection_label)
         self.confirm_checkbox = QCheckBox("我已确认所选仓库的同步方向与目标删除范围")
@@ -119,7 +136,9 @@ class IncrementalPage(FeaturePage):
         self.execute_button.clicked.connect(self._start_execute)
         self.cancel_button.clicked.connect(self.cancel_requested)
         self.confirm_checkbox.toggled.connect(self.refresh_actions)
-        self.vault_table.currentCellChanged.connect(self._current_pair_changed)
+        self.vault_table.cellClicked.connect(self._browse_row)
+        self.vault_table.cellActivated.connect(self._browse_row)
+        self.vault_table.itemChanged.connect(self._checked_changed)
         self.preview_tabs.currentChanged.connect(self._refresh_preview)
         self.refresh_actions()
 
@@ -143,10 +162,11 @@ class IncrementalPage(FeaturePage):
         self.analysis = None
         self.last_result = None
         self.choices.clear()
+        self.excluded.clear()
         self.source_selectors.clear()
         self.confirm_checkbox.setChecked(False)
         self.vault_table.setRowCount(0)
-        self.model.set_rows([])
+        self._close_details()
         self.preview_title.setText("选中仓库，可分别查看两种来源方案的影响")
         self.issues_label.hide()
         self.summary_label.setText("尚未扫描；所有仓库来源需逐个选择。")
@@ -186,20 +206,28 @@ class IncrementalPage(FeaturePage):
         self.vault_table.setRowCount(len(analysis.pairs))
         for row, pair in enumerate(analysis.pairs):
             plan = pair.local_plan or pair.portable_plan
-            counts = plan.counts if plan else {}
+            counts = Counter(item.action for item in _own_changes(plan)) if plan else {}
             local_only = counts.get("add", 0) + counts.get("mkdir", 0)
             portable_only = counts.get("delete", 0) + counts.get("rmdir", 0)
             if pair.local_plan is None:
                 local_only, portable_only = portable_only, local_only
             differences = counts.get("update", 0) + counts.get("rename", 0)
-            summary = f"电脑独有 {local_only} / 硬盘独有 {portable_only} / 不同 {differences}"
+            summary = ("仅嵌套仓库有变更" if plan and plan.has_changes and not counts else
+                       f"电脑独有 {local_only} / 硬盘独有 {portable_only} / 不同 {differences}")
             tooltip = (f"对应路径：{pair.relative_path}\n电脑：{pair.local_path}\n"
                        f"移动硬盘：{pair.portable_path}\n{summary}\n"
                        "按内容与目录结构比较，不以数量或时间判定新旧。")
-            for column, value in ((0, pair.relative_path), (1, summary),
-                                  (3, "无法处理" if pair.errors or analysis.issues else "待选择")):
+            usable = not pair.errors and not analysis.issues
+            box = QTableWidgetItem()
+            box.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable if usable else Qt.ItemFlag.NoItemFlags)
+            box.setCheckState(Qt.CheckState.Checked if usable else Qt.CheckState.Unchecked)
+            if not usable:
+                self.excluded.add(pair.key)
+            self.vault_table.setItem(row, 0, box)
+            for column, value in ((1, pair.relative_path), (2, summary),
+                                  (4, "待选来源" if usable else "无法处理")):
                 item = QTableWidgetItem(value)
-                item.setToolTip("\n".join(pair.errors) if pair.errors and column == 3 else tooltip)
+                item.setToolTip("\n".join(pair.errors) if pair.errors and column == 4 else tooltip)
                 self.vault_table.setItem(row, column, item)
             selector = QComboBox()
             selector.addItem("暂不处理", "")
@@ -208,9 +236,9 @@ class IncrementalPage(FeaturePage):
                     selected = pair.plan_for(side)
                     if selected and selected.can_execute and selected.has_changes:
                         selector.addItem(label, side)
-            selector.setToolTip("由你指定此仓库的来源；目标将按来源新增、覆盖和删除，含其中的嵌套子仓库。")
+            selector.setToolTip("按此来源新增、覆盖和删除目标内容。取消勾选的子仓库会跳过。")
             self.source_selectors[pair.key] = selector
-            self.vault_table.setCellWidget(row, 2, selector)
+            self.vault_table.setCellWidget(row, 3, selector)
             selector.currentIndexChanged.connect(lambda _index, key=pair.key: self._choice_changed(key))
         summary = ("扫描不完整，本批无法执行。" if analysis.issues else
                    f"待查看 {len(analysis.pairs)} 个仓库；已隐藏 {analysis.identical_count} 个一致仓库。")
@@ -221,15 +249,12 @@ class IncrementalPage(FeaturePage):
         self.issues_label.setText(issue_text)
         self.issues_label.setToolTip(issue_text)
         self.issues_label.setVisible(bool(issues))
-        if analysis.pairs:
-            self.vault_table.selectRow(0)
-            self._current_pair_changed()
         if analysis.issues:
             self.set_status("扫描不完整，本批无法执行。请查看明细后重新扫描。", "warning")
         elif issues:
             self.set_status("扫描存在问题；异常仓库不能执行，请查看明细。", "warning")
         else:
-            self.set_status("扫描完成，请逐个选择来源。" if analysis.pairs else "两端对应仓库一致，无需更新。",
+            self.set_status("点击仓库查看明细，为要执行的仓库选择来源。" if analysis.pairs else "两端对应仓库一致，无需更新。",
                             "success")
         self.message_logged.emit(self.summary_label.text())
         self.refresh_actions()
@@ -243,21 +268,74 @@ class IncrementalPage(FeaturePage):
         self.confirm_checkbox.setChecked(False)
         if self.analysis:
             row = next(index for index, pair in enumerate(self.analysis.pairs) if pair.key == key)
-            self.vault_table.item(row, 3).setText("待执行" if side else "待选择")
-            self.vault_table.selectRow(row)
-            self._current_pair_changed()
+            self._update_choice_labels()
+            if row == self.detail_row:
+                self._browse_row(row, 1)
+            elif self.detail_row >= 0:
+                self._refresh_preview()
         self.refresh_actions()
 
-    def _current_pair_changed(self, *_: Any) -> None:
-        row = self.vault_table.currentRow()
-        if self.analysis and 0 <= row < len(self.analysis.pairs):
-            pair = self.analysis.pairs[row]
-            side = self.choices.get(pair.key, "local" if pair.local_plan else "portable")
-            self.preview_tabs.setCurrentIndex(0 if side == "local" else 1)
+    def _browse_row(self, row, column):
+        if not column or self.analysis is None:
+            return
+        self.detail_row = row
+        self.details_panel.show()
+        pair = self.analysis.pairs[row]
+        side = self.choices.get(self._choice_owner(pair.key)) or ("local" if pair.local_plan else "portable")
+        self.preview_tabs.setCurrentIndex(0 if side == "local" else 1)
         self._refresh_preview()
 
+    def _close_details(self):
+        self.detail_row = -1
+        self.details_panel.hide()
+        self.model.set_rows([])
+
+    def _choice_owner(self, key):
+        while key not in self.excluded:
+            if key in self.choices:
+                return key
+            if key == ".":
+                break
+            key = key.rpartition("/")[0] or "."
+        return None
+
+    def _update_choice_labels(self):
+        for row, pair in enumerate(self.analysis.pairs):
+            if pair.errors or self.analysis.issues:
+                continue
+            side = self.choices.get(self._choice_owner(pair.key))
+            if pair.key in self.excluded:
+                status = "本轮跳过"
+            elif pair.key in self.choices:
+                status = "待执行"
+            elif side:
+                status = "随父仓库 · " + ("电脑为源" if side == "local" else "移动硬盘为源")
+            else:
+                status = "待选来源"
+            self.vault_table.item(row, 4).setText(status)
+
+    def _checked_changed(self, item):
+        if item.column() != 0 or self.analysis is None:
+            return
+        key = self.analysis.pairs[item.row()].key
+        if key not in self.source_selectors:  # The row is still being populated.
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self.excluded.discard(key)
+            side = self.source_selectors[key].currentData()
+            if side:
+                self.choices[key] = side
+        else:
+            self.excluded.add(key)
+            self.choices.pop(key, None)
+        self._update_choice_labels()
+        self.confirm_checkbox.setChecked(False)
+        if self.detail_row >= 0:
+            self._refresh_preview()
+        self.refresh_actions()
+
     def _refresh_preview(self, *_: Any) -> None:
-        row = self.vault_table.currentRow()
+        row = self.detail_row
         if self.analysis is None or not 0 <= row < len(self.analysis.pairs):
             self.model.set_rows([])
             return
@@ -265,13 +343,19 @@ class IncrementalPage(FeaturePage):
         side = "local" if self.preview_tabs.currentIndex() == 0 else "portable"
         plan = pair.plan_for(side)
         source, target = ("电脑", "移动硬盘") if side == "local" else ("移动硬盘", "电脑")
-        chosen = self.choices.get(pair.key)
+        chosen = self.choices.get(self._choice_owner(pair.key))
         selection = "本轮已选" if chosen == side else "仅供查看，未选择此方案"
         self.preview_title.setText(f"{pair.relative_path} · {source} → {target} · {selection}")
         self.preview_title.setToolTip(f"电脑：{pair.local_path}\n移动硬盘：{pair.portable_path}")
         if plan:
+            try:
+                plan = exclude_nested(pair, plan, self.excluded)
+            except SyncError as exc:
+                self.model.set_rows([])
+                self.preview_title.setText(str(exc))
+                return
             self.model.set_context(plan.source, plan.target, source, target)
-            self.model.set_rows([item for item in plan.items if item.action != "skip"])
+            self.model.set_rows(list(_own_changes(plan)))
         else:
             self.model.set_rows([])
             self.preview_title.setText(f"{pair.relative_path} · 此来源不可用（仓库缺失或存在扫描问题）")
@@ -280,7 +364,7 @@ class IncrementalPage(FeaturePage):
     def _selected(self):
         if not self._paths_match() or self.analysis is None:
             raise SyncError("请先扫描当前路径。")
-        return selected_plans(self.analysis, self.choices)
+        return selected_plans(self.analysis, self.choices, excluded=self.excluded)
 
     def _start_execute(self) -> None:
         if self._task_active or self._global_busy or self._external_recovery_pending:
@@ -302,9 +386,10 @@ class IncrementalPage(FeaturePage):
         ) != QMessageBox.StandardButton.Yes:
             return
         analysis, choices, state = self.analysis, dict(self.choices), self.state_dir
+        excluded = frozenset(self.excluded)
         self.confirm_checkbox.setChecked(False)
         self.start_task("execute", lambda cancel, progress: IncrementalEngine(state).execute(
-            analysis, choices, allow_empty=bool(empty), cancel=cancel, progress=progress))
+            analysis, choices, excluded=excluded, allow_empty=bool(empty), cancel=cancel, progress=progress))
         if self._task_active:
             for pair, plan in selected:
                 self.message_logged.emit(f"计划更新（尚未完成） {pair.relative_path}：{plan.source} → {plan.target}；"
@@ -319,20 +404,31 @@ class IncrementalPage(FeaturePage):
             if status == "ok":
                 self.last_result = payload
                 outcomes = {outcome.key: outcome.result for outcome in payload.outcomes}
+                completed = sum(item.status == "success" for item in outcomes.values())
+                requested = len(self.choices)
                 if self.analysis:
                     for row, pair in enumerate(self.analysis.pairs):
-                        result = outcomes.get(pair.key)
-                        if result:
+                        owner = self._choice_owner(pair.key)
+                        if owner is None:
+                            continue
+                        result = outcomes.get(owner)
+                        if owner != pair.key:
+                            requested += 1
+                            completed += bool(result and result.status == "success")
+                        if result and owner != pair.key:
+                            self.vault_table.item(row, 4).setText(
+                                "随父仓库完成" if result.status == "success" else "父仓库未完整执行")
+                            self.vault_table.item(row, 4).setToolTip("\n".join(result.errors))
+                        elif result:
                             text = (f"{'完成' if result.status == 'success' else '未完成'} · "
                                     f"复制 {result.copied_files} / 删 {result.deleted_files + result.deleted_dirs}")
-                            self.vault_table.item(row, 3).setText(text)
-                            self.vault_table.item(row, 3).setToolTip(text + "\n" + "\n".join(result.errors))
+                            self.vault_table.item(row, 4).setText(text)
+                            self.vault_table.item(row, 4).setToolTip(text + "\n" + "\n".join(result.errors))
                             self.message_logged.emit(f"{pair.relative_path}：{text}；实际复制 {format_bytes(result.copied_bytes)}。")
-                        elif pair.key in self.choices:
-                            self.vault_table.item(row, 3).setText("未执行")
-                            self.vault_table.item(row, 3).setToolTip("\n".join(payload.errors))
-                completed = sum(item.result.status == "success" for item in payload.outcomes)
-                summary = (f"完成 {completed}/{len(self.choices)} 个仓库；"
+                        else:
+                            self.vault_table.item(row, 4).setText("未执行")
+                            self.vault_table.item(row, 4).setToolTip("\n".join(payload.errors))
+                summary = (f"完成 {completed}/{requested} 个仓库；"
                            + ("请重新扫描核对。" if payload.status == "success"
                               else "执行前已停止，本批尚未写入任何仓库；请重新扫描。"
                               if not payload.outcomes
@@ -363,21 +459,23 @@ class IncrementalPage(FeaturePage):
         self.portable_picker.set_controls_enabled(available)
         self.analyze_button.setEnabled(available and bool(self.local_picker.value and self.portable_picker.value))
         self.deep_checkbox.setEnabled(available)
-        for selector in self.source_selectors.values():
-            selector.setEnabled(available and self.analysis is not None and selector.count() > 1)
+        self.vault_table.setEnabled(available and self.analysis is not None)
+        for key, selector in self.source_selectors.items():
+            selector.setEnabled(available and self.analysis is not None and selector.count() > 1 and key not in self.excluded)
         executable = False
         try:
             selected = self._selected()
             counts = [plan.counts for _, plan in selected]
             deleted = sum(count["delete"] + count["rmdir"] for count in counts)
             size = sum(plan.bytes_to_copy for _, plan in selected)
-            self.selection_label.setText(f"已选 {len(selected)} 个仓库 · 复制 {format_bytes(size)} · "
-                                         f"从各自目标删除 {deleted} 项；范围含嵌套子仓库。")
+            vault_count = sum(self._choice_owner(pair.key) is not None for pair in self.analysis.pairs)
+            self.selection_label.setText(f"已选 {vault_count} 个仓库 · 复制 {format_bytes(size)} · "
+                                         f"从各自目标删除 {deleted} 项。")
             self.selection_label.setToolTip("\n".join(f"{pair.relative_path}：{plan.source} → {plan.target}"
                                                        for pair, plan in selected))
             executable = available and not self._external_recovery_pending
         except SyncError as exc:
-            self.selection_label.setText(str(exc) if self.choices else "请选择来源；所选仓库范围包含其嵌套子仓库。")
+            self.selection_label.setText(str(exc) if self.choices else "请为本轮要执行的仓库选择来源。")
         self.confirm_checkbox.setEnabled(executable)
         self.execute_button.setEnabled(executable and self.confirm_checkbox.isChecked())
         self.cancel_button.setVisible(self._task_active)

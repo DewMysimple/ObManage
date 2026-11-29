@@ -207,6 +207,8 @@ def test_pull_preview_names_delete_location_and_hides_skips(application, directi
     wait_for_idle(application, widget)
     assert widget.plan.counts["skip"] == 75
     assert widget.plan.counts["delete"] == 1
+    assert widget.vault_preview.model.rowCount() == 1 and widget.table_model.rowCount() == 0
+    widget.vault_preview.open_group("")
     model = widget.table.model()
     assert model.rowCount() == 1
     row = "\n".join(str(model.data(model.index(0, col)) or "") for col in range(model.columnCount()))

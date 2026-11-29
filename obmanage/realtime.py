@@ -6,6 +6,7 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import chain
 
 from .engine import (SYNC_MODE_MIRROR, SYNC_MODE_NO_VIDEO, SyncEngine, _cancelled, _hash_file,
                      _key, _mutate_target_file, _profile_pair_id, _protected_directory_keys,
@@ -18,6 +19,7 @@ from .paths import (canonical, checked_child_snapshot, identity, native, overlap
 from .realtime_store import Agreed, LiveCopyRecords, RealtimeStore, path_key
 from .realtime_watch import require_closed_writer
 from .store import BaselineStore
+from .vault_scope import VaultLayout, VaultScope
 
 
 DELETE_DELAY = 6.0
@@ -88,10 +90,15 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
     require_recovery_clear(state_dir)
     engine = SyncEngine(state_dir)
     plan = engine.analyze(source, target, mode=mode, deep=True, cancel=cancel, progress=progress)
+    if not plan.can_select_vaults:
+        raise SyncError("\n".join(plan.errors))
+    approved = confirm(plan)
+    if not approved:
+        raise SyncCancelled("已取消开启实时同步。")
+    if isinstance(approved, frozenset):
+        plan = engine.select_vaults(plan, approved)
     if not plan.can_execute:
         raise SyncError("\n".join(plan.errors))
-    if not confirm(plan):
-        raise SyncCancelled("已取消开启实时同步。")
     _cancelled(cancel)
     require_recovery_clear(state_dir)
     _require_disjoint(source, target, automatic)
@@ -109,6 +116,9 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
     roots = validate_roots(source, target)
     roots["configured_paths"] = [canonical(source), canonical(target)]
     roots["portable_locator"] = _portable_locator(roots)
+    scope = plan.context.get("vault_scope")
+    if scope is not None:
+        roots["vault_scope"] = scope.record()
     if os.name == "nt":
         roots["root_birth"] = {s: os.lstat(native(roots[s])).st_birthtime_ns for s in ("source", "target")}
     revalidate_roots(plan.context, target_root=expected_root)
@@ -121,6 +131,8 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
             token = store.bind(mode, roots)
             for name, src in plan.context["source_entries"].items():
                 _cancelled(cancel)
+                if scope is not None and not scope.includes(name, "mkdir" if src["kind"] == "dir" else "add"):
+                    continue
                 if src["kind"] == "file":
                     row = verified.get(path_key(name))
                     if not row or row[0] != src:
@@ -132,7 +144,7 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
                         raise SyncError(f"建立实时记录时目标目录已改变：{name}")
                     digest = ""
                 target_name = name
-                if src["kind"] == "dir" and _key(name) in protected:
+                if src["kind"] == "dir" and (_key(name) in protected or scope is not None):
                     target_name = _spelling(roots["target"], name)
                 store.save(token, Agreed(name, target_name, src, b, digest))
         return token
@@ -257,6 +269,34 @@ def _observe_pair(roots, names, store, token, mode, cancel, progress, out):
     return src, dst, excluded, None
 
 
+def _observed_vault_scope(scope, roots, src, dst, names, cancel):
+    # A file notification can arrive before the marker notification for its directory.
+    # Probe only those ancestors missing from the partial inventories.
+    ancestors = set()
+    for name in names or ():
+        parent = name.rpartition("/")[0]
+        while parent and parent not in ancestors:
+            ancestors.add(parent)
+            parent = parent.rpartition("/")[0]
+    markers = {}
+    for parent in ancestors:
+        _cancelled(cancel)
+        if path_key(parent) in scope.layout.names or ".obsidian" in parent.casefold().split("/"):
+            continue
+        marker = parent + "/.obsidian"
+        if marker not in src and marker not in dst:
+            for side in ("source", "target"):
+                _, state = checked_child_snapshot(roots[side], marker)
+                if state and state["kind"] == "dir":
+                    markers[marker] = state
+                    break
+    layout = VaultLayout.from_entries(chain(src.items(), dst.items(), markers.items()), known=scope.layout.roots)
+    if layout.names.keys() <= scope.layout.names.keys():
+        return scope
+    # Previously omitted boundaries stay protected even after a marker is removed.
+    return VaultScope(VaultLayout(tuple((dict(scope.layout.names) | dict(layout.names)).values())), scope.selected)
+
+
 def reconcile(state_dir, source, target, mode, token, names, cancel, progress=None, *, idle=False, automatic=()):
     """None requests a full content check. Named saves inspect only the affected paths."""
     if mode not in (SYNC_MODE_MIRROR, SYNC_MODE_NO_VIDEO):
@@ -285,6 +325,13 @@ def reconcile(state_dir, source, target, mode, token, names, cancel, progress=No
             validate_state_separation(state_dir, (source, target))
             roots.update(target=target, target_anchor=target, target_anchor_state=roots["target_root"])
             _check_binding(roots)
+            bound = roots.get("vault_scope")
+            scope = VaultScope.from_record(bound) if bound is not None else None
+            if scope is not None and names is not None:
+                names = tuple(n for n in names if scope.owns(n) or path_key(n) in scope.required_parents)
+                if not names:
+                    out.covered = ()
+                    return out
             src, dst, excluded, scopes = _observe_pair(roots, names, store, token, mode, cancel, progress, out)
             src_keys = {path_key(n) for n in src}
             protected = _protected_directory_keys(excluded)
@@ -295,6 +342,11 @@ def reconcile(state_dir, source, target, mode, token, names, cancel, progress=No
             requested = scopes
             if expanded:
                 src, dst, excluded, scopes = _observe_pair(roots, None, store, token, mode, cancel, progress, out)
+            if scope is not None:
+                observed = _observed_vault_scope(scope, roots, src, dst, scopes, cancel)
+                if observed is not scope:
+                    store.remember_scope(token, mode, observed)
+                    scope = observed
             out.namespace_checked = scopes is None
             out.covered = requested if expanded else () if idle else scopes
             before = store.records(token, scopes)
@@ -303,7 +355,7 @@ def reconcile(state_dir, source, target, mode, token, names, cancel, progress=No
             reuse_except = requested if expanded else () if idle else None
             try:
                 _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
-                               before, reuse_except, out, cancel, progress)
+                               before, reuse_except, out, cancel, progress, scope)
                 _check_binding(roots)
             except (OSError, SyncError, SyncCancelled, sqlite3.Error) as exc:
                 if not out.changed:
@@ -450,14 +502,25 @@ def _compare(source, target, src, dst, sources, targets, before, protected, stag
 
 
 def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
-                   before, reuse_except, out, cancel, progress):
+                   before, reuse_except, out, cancel, progress, scope=None):
     source, target = roots["source"], roots["target"]
+    observed_source = src
+    if scope is not None:
+        def within(entries):
+            return {n: state for n, state in entries.items()
+                    if scope.includes(n, "mkdir" if state["kind"] == "dir" else "add")}
+        src, dst = within(src), within(dst)
+        before = {k: row for k, row in before.items()
+                  if scope.owns(row.source_name) or k in scope.required_parents}
     plan = SyncPlan(source, target, mode=mode, pair_id=_profile_pair_id(roots["pair_id"], mode))
     plan.context = dict(roots, source_entries=src, target_entries=dst,
                         target_names={_key(n): n for n in dst})
     sources = {path_key(n): n for n in src}
     targets = {path_key(n): n for n in dst}
     protected = _protected_directory_keys(excluded)
+    if scope is not None:
+        protected.update(_key(n) for n in scope.protected_parents)
+        protected.update(_key(n) for n in scope.required_parents if not scope.owns(n))
     expected = {_key(n): state for n, state in dst.items()}
     # A crashed staging file is recoverable only through the engine's exact ownership record.
     owned = dict(cache.temps(plan.pair_id))
@@ -560,8 +623,9 @@ def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
         return
     moved = _moved_destinations(changes.removals, before, sources, src, changes.source_hashes, expected)
     unpaired = len(changes.removals) - len(moved)
-    empty = not src or (any(i.action == "delete" for i in changes.removals)
-                        and not any(s["kind"] == "file" for s in src.values()))
+    has_source = bool(src) if scope is None else any(scope.owns(name) for name in src)
+    empty = not has_source or (any(i.action == "delete" for i in changes.removals)
+                               and not any(s["kind"] == "file" for s in src.values()))
     now = time.time()
     with store.db:
         recent = store.recent_deletions(token, now)
@@ -585,7 +649,7 @@ def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
     # Directory timestamps may have changed; the source has not been written by us.
     require_recovery_clear(engine.state_dir)
     live, _ = _inventory(source, None, mode, cancel)
-    if live != src:
+    if live != observed_source:
         out.retry.update(i.relative_path for i in changes.removals)
         return
     for item in sorted(changes.removals, key=lambda i: (i.action == "rmdir", -i.relative_path.count("/"))):

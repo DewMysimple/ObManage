@@ -67,14 +67,17 @@ from .sync_workflow import (
     SyncIntent, SyncRequest, confirmation_text, preview_copy, run_sync, sync_input_error,
     would_empty_target,
 )
-from .pages.backup import VaultBackupPage
+from .pages.backup import BackupPlanTableModel, BackupPlanTableView, VaultBackupPage
 from .pages.archive import ArchivePage
 from .pages.common import FeaturePage, PathPicker
 from .pages.controls import DropDownCombo
 from .pages.vault_selection import CatalogPresentationCache, VaultSelection
+from .pages.vault_preview import WRITE_ACTIONS, VaultPreview, sync_groups
+from .vault_scope import VaultScope
 from .pages.icons import action_icon
 from .pages.incremental import IncrementalPage
-from .pages.distribution import ComSyncPage
+from .pages.distribution import ComSyncPage, DeploymentPreviewTableModel, approval_details, deployment_groups
+from .management.comsync_workflow import SyncApproval
 from .pages.registry import FEATURES
 from .pages.realtime import RealtimePanel
 from .realtime import automatic_overlap
@@ -380,7 +383,7 @@ class SyncWorker(QThread):
         except Exception as exc:
             self.completed.emit(("error", f"{type(exc).__name__}: {exc}"))
 
-    def _confirm(self, plan: SyncPlan) -> bool:
+    def _confirm(self, plan: SyncPlan) -> bool | frozenset[str]:
         if self.confirmation_exchange is None:
             return False
         return self.confirmation_exchange.ask(
@@ -818,7 +821,9 @@ class MainWindow(QMainWindow):
         self.table.fit_columns()
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_context_menu)
-        self.preview_stack.addWidget(self.table)
+        self.vault_preview = VaultPreview(self.table, self.table_model.set_items)
+        self.vault_preview.selection_changed.connect(self._mirror_selection_changed)
+        self.preview_stack.addWidget(self.vault_preview)
         preview_layout.addWidget(self.preview_stack, 1)
         layout.addWidget(preview, 1)
 
@@ -1174,6 +1179,7 @@ class MainWindow(QMainWindow):
                 pending.resolve(False)
                 return
             dialog = ConfirmationDialog(pending.prompt, self)
+            self._add_confirmation_preview(dialog, pending.prompt, worker)
         except Exception as exc:
             pending.resolve(False)
             self._log(f"无法显示最终确认，已撤销本轮写入授权：{exc}", level="error")
@@ -1183,11 +1189,66 @@ class MainWindow(QMainWindow):
         def finish(result: int) -> None:
             if self._worker_confirmation_dialog is dialog:
                 self._worker_confirmation_dialog = None
-            pending.resolve(result == ConfirmationDialog.DialogCode.Accepted)
+            decision = dialog.decision() if result == ConfirmationDialog.DialogCode.Accepted and dialog.approve.isEnabled() else False
+            if isinstance(decision, frozenset) and not isinstance(self._feature_page, RealtimePanel):
+                browser = self.vault_preview if worker is self._worker else self._feature_page.vault_preview
+                browser.set_selection(decision)
+            pending.resolve(decision)
             dialog.deleteLater()
 
         dialog.finished.connect(finish)
         dialog.show()
+
+    def _add_confirmation_preview(self, dialog, prompt, worker):
+        plan = prompt.payload
+        if isinstance(plan, SyncPlan):
+            live = isinstance(self._feature_page, RealtimePanel)
+            if live:
+                request = SyncRequest(plan.source, plan.target, "本机", "移动硬盘", plan.mode, SyncIntent.MANUAL)
+            else:
+                request = worker.request if worker is self._worker else self._feature_page._sync_request
+            model = BackupPlanTableModel(dialog)
+            model.set_context(plan.source, plan.target, request.source_name, request.target_name)
+            table = BackupPlanTableView()
+            groups = sync_groups(plan)
+        elif isinstance(plan, SyncApproval):
+            model = DeploymentPreviewTableModel(dialog)
+            table = QTableView()
+            groups = deployment_groups(plan.plan, plan.request.collection.path)
+        else:
+            return
+        table.setModel(model)
+        table.verticalHeader().hide()
+        table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        if isinstance(plan, SyncApproval):
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        browser = VaultPreview(table, model.set_rows)
+        browser.set_groups(groups, initial=prompt.initial_selection)
+
+        def update():
+            keys = browser.selection
+            if isinstance(plan, SyncPlan):
+                counts, _ = browser.totals(plan.vaults)
+                partial = keys if keys != groups.keys() else None
+                title, summary, _, approve = confirmation_text(request, plan, counts=counts, selected=partial)
+                if live:
+                    summary += "\n开启后持续同步本次勾选的范围。"
+                    approve = ("开启并" + approve if would_empty_target(plan, counts=counts, selected=partial)
+                               else "开启实时同步")
+                else:
+                    dialog.setWindowTitle(title)
+                dialog.approve.setText(approve)
+                enabled = bool(keys) and not counts["error"] and (live or any(counts[a] for a in WRITE_ACTIONS))
+            else:
+                counts, _ = browser.totals()
+                dialog.details.setPlainText(approval_details(plan, keys))
+                summary = (f"本轮写入 {len(keys)} 个仓库。新增 {counts['add']} 项，"
+                           f"更新 {counts['update']} 项，删除 {counts['delete']} 项。")
+                enabled = bool(keys)
+            dialog.summary.setText(summary)
+            dialog.approve.setEnabled(enabled)
+        dialog.add_review(browser, update)
 
     def _dismiss_worker_confirmation(self) -> None:
         dialog = getattr(self, "_worker_confirmation_dialog", None)
@@ -1399,7 +1460,7 @@ class MainWindow(QMainWindow):
         self.plan = None
         self._preview_request = None
         self._reviewed_plan = None
-        self.table_model.set_items([])
+        self.vault_preview.set_groups({})
         self.preview_stack.setCurrentIndex(0)
         self.empty_title.setText("等待分析仓库差异")
         self.empty_detail.setText("可先预览变更，再点击同步执行。直接同步会先显示本轮差异。")
@@ -1460,18 +1521,27 @@ class MainWindow(QMainWindow):
             return
         if self.schedule_toggle.isChecked():
             source, target = self._paths()
+            turning_on = not self.settings.schedule_enabled
+            selection = self.vault_preview.selection
+            partial = (self._reviewed_plan is not None and selection != self.vault_preview.model.groups.keys())
             conflict = source and target and any(p.enabled and automatic_overlap(
                 source, target, p.config["source"], p.active_target or p.config["target"])
                 for p in self.live_panels.values())
-            if conflict or not source or not target:
+            if conflict or not source or not target or turning_on and partial and not selection:
                 blocker = QSignalBlocker(self.schedule_toggle)
                 self.schedule_toggle.setChecked(False)
                 del blocker
                 self._set_status("此范围正在实时同步，请先暂停实时同步。" if conflict else
-                                 "请先填写本机仓库和移动硬盘仓库的位置。", "warning")
+                                 "请先填写本机仓库和移动硬盘仓库的位置。" if not source or not target else
+                                 "请先勾选要定时同步的仓库。", "warning")
             else:
                 self.settings.bound_source = source
                 self.settings.bound_target = target
+                if turning_on:
+                    self.settings.bound_vault_scope = (
+                        VaultScope(self._reviewed_plan.vaults, selection).record() if partial else None)
+        if not self.schedule_toggle.isChecked():
+            self.settings.bound_vault_scope = None
         self._persist()
         self.scheduler.configure(self.settings)
         self._refresh_schedule_controls()
@@ -1490,6 +1560,7 @@ class MainWindow(QMainWindow):
         self.settings.schedule_enabled = False
         self.settings.bound_source = ""
         self.settings.bound_target = ""
+        self.settings.bound_vault_scope = None
         self.scheduler.pause()
         self._persist()
         self._refresh_schedule_controls()
@@ -1508,7 +1579,9 @@ class MainWindow(QMainWindow):
         enabled = self.schedule_toggle.isChecked()
         next_run = self.scheduler.next_run
         if enabled and next_run:
-            self.next_run_label.setText(f"下次同步  {next_run:%m-%d %H:%M}")
+            binding = self.settings.bound_vault_scope
+            scope = f"所选 {len(binding['selected'])} 组" if binding else "全部仓库"
+            self.next_run_label.setText(f"{scope} · 下次同步  {next_run:%m-%d %H:%M}")
         else:
             self.next_run_label.setText("已关闭 · 手动同步")
         self.tray_pause_action.setEnabled(enabled and not self._exit_requested)
@@ -1590,7 +1663,9 @@ class MainWindow(QMainWindow):
             and state_location_safe
             and not recovery_pending
             and not input_error
+            and self._mirror_selection_ready()
         )
+        self.vault_preview.model.editable = available and self._reviewed_plan is not None
         if recovery_pending:
             self.sync_button.setToolTip("请在事务处理页处理待确认或待恢复的事务后再同步。")
         else:
@@ -1631,6 +1706,19 @@ class MainWindow(QMainWindow):
     def start_sync(self) -> None:
         self._start_mirror(SyncIntent.MANUAL)
 
+    def _mirror_selection_ready(self):
+        return (self._reviewed_plan is None or bool(self.vault_preview.selection)
+                and (not self._reviewed_plan.has_changes and self._reviewed_plan.can_execute
+                     or self.vault_preview.can_sync(self._reviewed_plan.vaults)))
+
+    def _mirror_selection_changed(self):
+        if self.plan is not None:
+            self._update_counts(self.plan, self.vault_preview.totals(self.plan.vaults))
+            if self._reviewed_plan is not None:
+                self._set_status("已更新本轮范围，请核对所选变更。" if self._mirror_selection_ready()
+                                 else "请勾选有变更且可执行的仓库。")
+        self._refresh_actions()
+
     def _start_mirror(self, intent: SyncIntent, deep: bool = False) -> None:
         if self.busy or self._exit_requested:
             return
@@ -1661,6 +1749,9 @@ class MainWindow(QMainWindow):
             self._set_status("定时范围与实时同步重叠，定时已暂停。", "warning")
             return
         reviewed = self._reviewed_plan if intent is SyncIntent.MANUAL else None
+        if reviewed is not None and not self._mirror_selection_ready():
+            return
+        selected = self.vault_preview.partial_selection if reviewed is not None else None
         self._reviewed_plan = None
         if reviewed is None:
             self._invalidate_plan()
@@ -1677,7 +1768,9 @@ class MainWindow(QMainWindow):
         self._set_status(f"正在{action} · {source_name} → {target_name}", "busy")
         self._log(f"{'定时' if intent is SyncIntent.SCHEDULED else '手动'}{action}：{source} → {target}",
                   feature="mirror", event=action)
-        request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_MIRROR, intent, deep, reviewed)
+        binding = self.settings.bound_vault_scope if intent is SyncIntent.SCHEDULED else None
+        request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_MIRROR, intent, deep, reviewed,
+                              selected, VaultScope.from_record(binding) if binding is not None else None)
         self._preview_request = request if intent is SyncIntent.PREVIEW else None
         self._start_worker(request)
 
@@ -1775,7 +1868,7 @@ class MainWindow(QMainWindow):
             self._notify("本轮同步未完成", str(payload), warning=True)
         elif isinstance(payload, SyncPlan):
             if request.intent is not SyncIntent.PREVIEW or self._preview_request is request:
-                if self._preview_request is request and self._mirror_engine.prepared(payload) and payload.can_execute:
+                if self._preview_request is request and self._mirror_engine.prepared(payload) and payload.can_select_vaults:
                     self._reviewed_plan = payload
                 self._accept_plan(preview_copy(payload), scheduled)
         else:
@@ -1793,7 +1886,7 @@ class MainWindow(QMainWindow):
             return
         source_name, target_name = self._endpoint_names()
         self.table_model.set_context(plan.source, plan.target, source_name, target_name)
-        self.table_model.set_items(plan.items)
+        self.vault_preview.set_groups(sync_groups(plan))
         self._update_counts(plan)
         self.filter_tabs.setCurrentIndex(0)
         self._change_filter(0)
@@ -1802,7 +1895,8 @@ class MainWindow(QMainWindow):
         self.current_file.setToolTip("")
         if not plan.can_execute:
             errors = plan.errors or [item.reason for item in plan.items if item.action == "error"]
-            self._set_status(f"本轮无法同步：{errors[0] if errors else '存在无法处理的文件。'}", "error")
+            hint = "可取消勾选异常仓库，再同步其他仓库。" if plan.can_select_vaults else "本轮无法同步。"
+            self._set_status(f"{hint} {errors[0] if errors else '存在无法处理的文件。'}", "error")
             self.empty_title.setText("本轮无法同步")
             self.empty_detail.setText(errors[0] if errors else "请查看异常列表及日志。")
             for error in errors:
@@ -1833,8 +1927,8 @@ class MainWindow(QMainWindow):
             self._set_status(f"预览已就绪。{hint}", "success")
         self._refresh_actions()
 
-    def _update_counts(self, plan: SyncPlan) -> None:
-        counts = plan.counts
+    def _update_counts(self, plan: SyncPlan, totals=None) -> None:
+        counts, size = totals if totals is not None else (plan.counts, plan.bytes_to_copy)
         source_name, target_name = self._endpoint_names()
         self.stat_values["add"].setText(f"{counts['add'] + counts['mkdir']:,}")
         self.stat_values["update"].setText(f"{counts['update'] + counts.get('rename', 0):,}")
@@ -1847,7 +1941,9 @@ class MainWindow(QMainWindow):
         )
         self.stat_details["delete"].setText(f"{counts['delete']:,} 文件 · {counts['rmdir']:,} 文件夹")
         self.stat_details["skip"].setText("内容未变化，无需复制")
-        self.copy_summary.setText(f"待复制  {format_bytes(plan.bytes_to_copy)}")
+        self.copy_summary.setText(f"待复制  {format_bytes(size)}")
+        if totals is not None:
+            return
         for index, (name, actions) in enumerate(FILTERS):
             total = len(plan.items) if actions is None else sum(counts.get(action, 0) for action in actions)
             self.filter_tabs.setTabText(index, f"{name} {total:,}")
@@ -1989,11 +2085,12 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def _change_filter(self, index: int) -> None:
         self.filter_model.set_actions(FILTERS[max(0, index)][1])
-        if self.filter_model.rowCount():
+        self.vault_preview.set_actions(FILTERS[max(0, index)][1])
+        if self.vault_preview.model.rowCount():
             self.preview_stack.setCurrentIndex(1)
         else:
             self.preview_stack.setCurrentIndex(0)
-            if self.table_model.items:
+            if self.vault_preview.model.groups:
                 self.empty_title.setText("此分类没有文件")
                 self.empty_detail.setText("切换其他分类查看本轮差异。")
 

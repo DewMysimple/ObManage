@@ -128,6 +128,29 @@ def test_close_save_and_final_confirmation_apply_only_frozen_write_vaults(sample
     assert result.openings[0].restore
 
 
+@pytest.mark.parametrize("reviewed", [True, False])
+def test_deselected_vault_never_enters_deployment_journal(sample, monkeypatch, reviewed):
+    state, vaults, freeze = sample
+    whole = freeze("A", "B", chosen=("obsidian", "claude"))
+    seen = workflow.preview(state, whole, Event(), None)
+    closed = []
+    monkeypatch.setattr(workflow, "close_target_sessions", lambda paths, **_: closed.extend(paths))
+    monkeypatch.setattr(workflow, "assert_target_sessions_closed", lambda *_a, **_kw: None)
+    kept = str(vaults["A"])
+    if reviewed:
+        request = freeze("A", chosen=("obsidian", "claude"))
+        result = workflow.synchronize(state, None, request, Event(), None,
+            lambda _: pytest.fail("confirmed unchanged subset twice"), reviewed=(whole, seen))
+        assert closed == [kept]
+    else:
+        result = workflow.synchronize(state, None, whole, Event(), None, lambda _: frozenset({kept}))
+    assert result.status == "success", result.error
+    assert _workspace(vaults["A"]).read_text() == "Source"
+    assert _workspace(vaults["B"]).read_text() == "B"
+    batch, = DeploymentEngine(state).list_batches()
+    assert {t.target_root for t in batch.targets} == {kept}
+
+
 @pytest.mark.parametrize("open_after", [True, False])
 def test_all_unchanged_skips_closing_confirmation_and_transaction(sample, monkeypatch, open_after):
     state, vaults, freeze = sample

@@ -137,7 +137,8 @@ def test_direct_backup_round_trip_moves_non_video_edits_and_preserves_videos(
         dialog = wait_for_confirmation(application, window)
         assert page.plan is not None and page.plan.can_execute
         assert page.plan.counts["exclude"] == 2
-        assert {item.action for item in page.model.rows} >= {"add", "exclude"}
+        assert not page.model.rows
+        assert set(dialog.review.model.visible[0].counts) >= {"add", "exclude"}
         details = dialog.findChild(QPlainTextEdit).toPlainText()
         assert str(portable) in details and str(laptop) in details
         assert not (laptop / "日记.md").exists()
@@ -337,6 +338,10 @@ def test_backup_preview_fits_all_supported_window_sizes(application, tmp_path, s
         settle(application)
         scroll = window.page_containers["vault_backup"]
         assert scroll.horizontalScrollBar().maximum() == 0
+        overview = page.vault_preview.table
+        assert overview.isVisible() and overview.horizontalHeader().length() == overview.viewport().width()
+        page.vault_preview.open_group("")
+        settle(application)
         assert page.table.horizontalScrollBar().maximum() == 0
         header = page.table.horizontalHeader()
         assert abs(header.length() - page.table.viewport().width()) <= 1

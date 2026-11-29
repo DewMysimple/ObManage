@@ -29,6 +29,7 @@ from ..management.trash import (
 )
 from ..paths import canonical
 from .common import FeaturePage, PathPicker, format_bytes, panel
+from .vault_preview import VaultCheckDelegate
 
 
 _RECORD_STATUS_TEXT = {
@@ -281,11 +282,11 @@ class TrashCleanupPage(FeaturePage):
         self.vault_table.setObjectName("trash_cleanup_vaults")
         self.vault_model = TrashVaultTableModel(self)
         self.vault_table.setModel(self.vault_model)
+        self.vault_table.setItemDelegateForColumn(0, VaultCheckDelegate(self.vault_table))
         self.vault_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.vault_table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         self.vault_table.verticalHeader().hide()
         self.vault_table.setMinimumHeight(96)
-        self.vault_table.setMaximumHeight(138)
         vault_header_view = self.vault_table.horizontalHeader()
         for column in (0, 1, 2, 3, 4):
             vault_header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -297,7 +298,8 @@ class TrashCleanupPage(FeaturePage):
         self.issues_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         vault_layout.addWidget(self.issues_label)
 
-        _, entries_layout = panel(self.body)
+        self.entries_panel, entries_layout = panel(self.body)
+        self.entries_panel.hide()
         entry_header = QHBoxLayout()
         entry_title = QLabel("精确内容预览")
         entry_title.setObjectName("SectionTitle")
@@ -305,6 +307,9 @@ class TrashCleanupPage(FeaturePage):
         self.entry_summary = QLabel("等待扫描")
         self.entry_summary.setObjectName("Muted")
         entry_header.addWidget(self.entry_summary, 1)
+        collapse = QPushButton("收起明细")
+        collapse.clicked.connect(self.entries_panel.hide)
+        entry_header.addWidget(collapse)
         entries_layout.addLayout(entry_header)
         self.entry_table = QTableView()
         self.entry_table.setObjectName("trash_cleanup_entries")
@@ -377,6 +382,8 @@ class TrashCleanupPage(FeaturePage):
         self.root_picker.changed.connect(self._root_changed)
         self.scan_button.clicked.connect(self._start_scan)
         self.vault_model.checked_changed.connect(self._selection_changed)
+        self.vault_table.clicked.connect(self._browse_vault)
+        self.vault_table.activated.connect(self._browse_vault)
         self.select_all_button.clicked.connect(lambda: self.vault_model.set_all(True))
         self.select_none_button.clicked.connect(lambda: self.vault_model.set_all(False))
         self.clear_confirm.toggled.connect(lambda *_: self.refresh_actions())
@@ -409,6 +416,7 @@ class TrashCleanupPage(FeaturePage):
         self.catalog = None
         self.vault_model.set_rows(())
         self.entry_model.set_rows(())
+        self.entries_panel.hide()
         self.vault_summary.setText("尚未扫描")
         self.entry_summary.setText("等待扫描")
         self.issues_label.setText("")
@@ -454,7 +462,7 @@ class TrashCleanupPage(FeaturePage):
         else:
             self.clear_confirm.setText("请先明确勾选至少一个非空回收站。")
         self.vault_summary.setText(
-            f"已扫描 {len(self.vault_model.rows)} 个回收站 · 已选 {len(selected)} 个"
+            f"已扫描 {len(self.vault_model.rows)} 个回收站 · 已选 {len(selected)} 个 · 点击仓库查看明细"
         )
         self.refresh_actions()
 
@@ -539,24 +547,8 @@ class TrashCleanupPage(FeaturePage):
         self.catalog = result.catalog
         self.plan = result.plan
         self.vault_model.set_rows(result.plan.vaults)
-        rows: list[TrashEntryRow] = []
-        for vault in result.plan.vaults:
-            vault_name = Path(vault.vault_root).name or vault.vault_root
-            for entry in vault.entries:
-                rows.append(TrashEntryRow(
-                    entry.kind,
-                    vault_name,
-                    vault.vault_root,
-                    canonical(os.path.join(
-                        vault.trash_path, *entry.relative_path.replace("\\", "/").split("/")
-                    )),
-                    entry.size,
-                    entry.sha256,
-                ))
-        rows.sort(key=lambda item: (
-            item.vault_root.casefold(), item.absolute_path.casefold(), item.absolute_path
-        ))
-        self.entry_model.set_rows(rows)
+        self.entry_model.set_rows(())
+        self.entries_panel.hide()
         files = sum(item.file_count for item in result.plan.vaults)
         directories = sum(item.dir_count for item in result.plan.vaults)
         size = sum(item.total_bytes for item in result.plan.vaults)
@@ -576,7 +568,7 @@ class TrashCleanupPage(FeaturePage):
         self._selection_changed()
         if not result.plan.vaults:
             self.set_status("没有找到带根级 .trash 的有效仓库。", "warning")
-        elif not rows:
+        elif not files and not directories:
             self.set_status("找到的仓库回收站均为空，不需要清理。", "success")
         elif issue_messages:
             self.set_status(
@@ -589,6 +581,18 @@ class TrashCleanupPage(FeaturePage):
                 f"已默认选择 {len(self.vault_model.checked_previews())} 个非空回收站。",
                 "success",
             )
+
+    def _browse_vault(self, index):
+        if self.plan is None or not index.isValid() or index.column() == 0:
+            return
+        vault = self.vault_model.rows[index.row()]
+        name = Path(vault.vault_root).name or vault.vault_root
+        self.entry_model.set_rows(TrashEntryRow(
+            entry.kind, name, vault.vault_root, canonical(os.path.join(vault.trash_path, entry.relative_path)),
+            entry.size, entry.sha256) for entry in sorted(vault.entries, key=lambda e: e.relative_path.casefold()))
+        self.entry_summary.setText(f"{name} · {vault.file_count} 个文件 · {vault.dir_count} 个目录 · {format_bytes(vault.total_bytes)}")
+        self.entry_summary.setToolTip(vault.trash_path)
+        self.entries_panel.show()
 
     def _reset_finalize_confirmation(self) -> None:
         blocker = QSignalBlocker(self.finalize_confirm)

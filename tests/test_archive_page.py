@@ -104,6 +104,32 @@ def test_controls_invalidate_preview_and_profiles_remember_separate_locations(wi
     assert widget.navigation_buttons["trash_cleanup"].text() == ".Trash"
 
 
+def test_archive_button_uses_only_checked_repository_rows(window, tmp_path):
+    from PySide6.QtCore import Qt
+    from test_incremental import vault
+    app, widget = window
+    root, out = tmp_path / "collection", tmp_path / "output"
+    out.mkdir()
+    for name in ("keep", "omit"):
+        vault(root, name, {"note": name.encode()})
+    page = widget.pages["archive"]
+    widget._show_page("archive")
+    page.source_picker.set_value(str(root))
+    page.output_edit.setText(str(out))
+    page.preview_button.click()
+    wait(app, lambda: not widget.busy)
+    browser = page.vault_preview
+    assert not page.model.rows and browser.selection == {"keep", "omit"}
+    browser.table.clicked.emit(browser.model.index(1, 1))
+    assert page.model.rows and all(e.path.startswith("omit") for e in page.model.rows)
+    browser.back.click()
+    assert browser.model.setData(browser.model.index(1, 0), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+    page.execute_button.click()
+    wait(app, lambda: not widget.busy)
+    with zipfile.ZipFile(page.result.output) as archive:
+        assert set(archive.namelist()) == {"keep/", "keep/.obsidian/", "keep/note"}
+
+
 def test_log_filters_persist_as_new_rows_arrive_and_time_range_is_inclusive(window):
     app, widget = window
     rows = [LogEntry("2026-09-20 10:00:00", "before", "archive", "打包", "one"),
@@ -142,7 +168,8 @@ def test_cloud_archive_and_log_filters_fit_small_normal_and_large(window, size):
     scroll = widget.page_containers["archive"]
     assert scroll.horizontalScrollBar().maximum() == 0
     assert page.source_picker.edit.width() >= 160
-    assert page.table.horizontalHeader().length() == page.table.viewport().width()
+    overview = page.vault_preview.table
+    assert overview.horizontalHeader().length() == overview.viewport().width()
     scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
     app.processEvents()
     assert scroll.viewport().rect().contains(QRect(page.execute_button.mapTo(scroll.viewport(), QPoint()), page.execute_button.size()))

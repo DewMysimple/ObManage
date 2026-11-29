@@ -65,6 +65,7 @@ from .common import FeaturePage, PathPicker, format_bytes, panel
 from .collection_root import CollectionRootPicker
 from .icons import action_icon
 from .controls import DropDownCombo
+from .vault_preview import PreviewGroup, VaultPreview
 
 
 _ACTION_TEXT = {
@@ -151,15 +152,15 @@ def _absolute_change_path(target_root: str, relative_path: str) -> str:
     return canonical(os.path.join(target_root, *parts))
 
 
-def _confirmation_prompt(approval: SyncApproval) -> TaskConfirmation:
+def approval_details(approval: SyncApproval, selected=None) -> str:
     request = approval.request
-    counts = Counter(change.action for target in approval.plan.targets for change in target.changes)
+    paths = tuple(p for p in approval.write_targets if selected is None or p in selected)
     detail = [
         f"来源：{request.source}",
         f"组件：{'、'.join(request.component_names)}",
         "",
-        f"写入目标（{len(approval.write_targets)} 个）",
-        *approval.write_targets,
+        f"写入目标（{len(paths)} 个）",
+        *paths,
     ]
     if approval.skipped:
         detail.extend(("", f"跳过目标（{len(approval.skipped)} 个）", *approval.skipped))
@@ -169,11 +170,16 @@ def _confirmation_prompt(approval: SyncApproval) -> TaskConfirmation:
         detail.extend(("", "同步成功后，若所选仓库尚未运行，将请求打开。"))
     else:
         detail.extend(("", "仅恢复本轮关闭的原有会话。"))
+    return "\n".join(detail)
+
+
+def _confirmation_prompt(approval: SyncApproval) -> TaskConfirmation:
+    counts = Counter(change.action for target in approval.plan.targets for change in target.changes)
     return TaskConfirmation(
         "确认本轮配置与模板同步",
-        f"所选 {len(request.selected_targets)} 个仓库，实际写入 {len(approval.write_targets)} 个。"
+        f"所选 {len(approval.request.selected_targets)} 个仓库，实际写入 {len(approval.write_targets)} 个。"
         f"新增 {counts['add']} 项，更新 {counts['update']} 项，删除 {counts['delete']} 项。",
-        "\n".join(detail),
+        approval_details(approval),
         payload=approval,
     )
 
@@ -205,6 +211,28 @@ class OpenVaultState:
     paths: tuple[str, ...] = ()
     issues: tuple[ManagementIssue, ...] = ()
     reliable: bool = True
+
+
+def deployment_groups(plan, root):
+    groups = {}
+    for target in plan.targets:
+        path = target.target_root
+        name = os.path.relpath(path, root) if root else Path(path).name
+        if path not in groups:
+            groups[path] = PreviewGroup(path, name, path)
+        group = groups[path]
+        for change in target.changes:
+            row = DeploymentPreviewRow(
+                change.action, target.component_id, name, path,
+                _absolute_change_path(target.target_path, change.relative_path), change.size,
+                change.reason, change.kind)
+            group.add(row, change.action, change.size if change.action in ("add", "update") else 0)
+            if change.action == "delete" and change.kind == "dir":
+                group.deleted_dirs += 1
+    order = {"delete": 0, "update": 1, "add": 2, "skip": 3}
+    for group in groups.values():
+        group.rows.sort(key=lambda r: (order.get(r.action, 4), r.component_id, r.absolute_path.casefold()))
+    return groups
 
 
 @dataclass(frozen=True)
@@ -600,12 +628,14 @@ class DistributionPage(FeaturePage):
             self.preview_table.setColumnHidden(1, True)
             preview_header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
             self.preview_table.setColumnWidth(2, 150)
-        preview_layout.addWidget(self.preview_table, 1)
-        self.preview_empty = QLabel("勾选目标后即可同步，也可先预览差异。\n新增、更新和删除的实际位置在此显示。", self.preview_table)
+        self.vault_preview = VaultPreview(self.preview_table, self.preview_model.set_rows)
+        self.vault_preview.selection_changed.connect(self._preview_selection_changed)
+        preview_layout.addWidget(self.vault_preview, 1)
+        self.preview_empty = QLabel("勾选目标后即可同步，也可先预览差异。", self.vault_preview.table)
         self.preview_empty.setObjectName("Muted")
         self.preview_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_empty.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        empty_layout = QVBoxLayout(self.preview_table.viewport())
+        empty_layout = QVBoxLayout(self.vault_preview.table.viewport())
         empty_layout.addWidget(self.preview_empty)
         self.preview_empty.setVisible(self.compact_sync)
         self.body.setStretch(self.body.count() - 1, 1)
@@ -939,7 +969,7 @@ class DistributionPage(FeaturePage):
         self._reset_finalize_confirmation()
         self.plan = None
         self._reviewed = None
-        self.preview_model.set_rows(())
+        self.vault_preview.set_groups({})
         self.preview_empty.setVisible(self.compact_sync)
         self.preview_summary.setText("新增 — · 更新 — · 删除：尚未分析 · 跳过 —")
         if not self._task_active:
@@ -1012,8 +1042,15 @@ class DistributionPage(FeaturePage):
     def _selected_target_paths(self) -> tuple[str, ...]:
         return tuple(vault.path for vault in self.target_model.checked_vaults())
 
+    def _execution_paths(self):
+        paths = self._selected_target_paths()
+        if self.plan is not None:
+            chosen = self.vault_preview.selection
+            return tuple(path for path in paths if path in chosen)
+        return paths
+
     def _update_occupancy_display(self, **_kwargs) -> None:
-        selected_count = len(self._selected_target_paths())
+        selected_count = len(self._execution_paths())
         open_hint = ("成功后若未运行，请求打开所选仓库。" if selected_count == 1
                      else "恢复本轮关闭的会话。")
         self.occupancy_status.setText("同步会正常关闭需要写入的目标仓库窗口。" + open_hint)
@@ -1036,10 +1073,10 @@ class DistributionPage(FeaturePage):
 
         self.start_task("catalog", operation)
 
-    def _freeze_request(self) -> ComSyncRequest:
+    def _freeze_request(self, *, for_execution=False) -> ComSyncRequest:
         assert self._catalog_root_binding is not None
         source = str(source_root(self.source_picker.value))
-        paths = self._selected_target_paths()
+        paths = self._execution_paths() if for_execution else self._selected_target_paths()
         return ComSyncRequest(
             version=self._request_version,
             source=source,
@@ -1076,9 +1113,9 @@ class DistributionPage(FeaturePage):
             return
         reviewed = self._reviewed
         self._reviewed = None
-        if reviewed is None:
+        if reviewed is None and self.plan is None:
             self._invalidate_plan("正在准备本轮同步。")
-        request = self._freeze_request()
+        request = self._freeze_request(for_execution=True)
         state_dir, config_path = self.state_dir, self.obsidian_config_path
 
         def operation(cancel, progress, confirm):
@@ -1204,48 +1241,30 @@ class DistributionPage(FeaturePage):
 
     def _accept_plan(self, plan: DeploymentPlan) -> None:
         self.plan = plan
-        rows: list[DeploymentPreviewRow] = []
-        counts = {name: 0 for name in _ACTION_TEXT}
-        delete_files = 0
-        delete_dirs = 0
-        for target in plan.targets:
-            target_name = Path(target.target_root).name or target.target_root
-            for change in target.changes:
-                counts[change.action] = counts.get(change.action, 0) + 1
-                if change.action == "delete":
-                    if getattr(change, "kind", "file") in {"dir", "directory", "folder"}:
-                        delete_dirs += 1
-                    else:
-                        delete_files += 1
-                rows.append(DeploymentPreviewRow(
-                    action=change.action,
-                    component_id=target.component_id,
-                    target_name=target_name,
-                    target_root=target.target_root,
-                    absolute_path=_absolute_change_path(target.target_path, change.relative_path),
-                    size=change.size,
-                    reason=change.reason,
-                    kind=getattr(change, "kind", "file"),
-                ))
-        action_order = {"delete": 0, "update": 1, "add": 2, "skip": 3}
-        rows.sort(key=lambda item: (
-            action_order.get(item.action, 9), item.target_root.casefold(),
-            item.component_id.casefold(), item.absolute_path.casefold(), item.absolute_path,
-        ))
-        self.preview_model.set_rows(rows)
+        self.vault_preview.set_groups(deployment_groups(plan, self.root_picker.value))
         self.preview_empty.hide()
+        self._preview_selection_changed()
+
+    def _preview_selection_changed(self):
+        groups = [self.vault_preview.model.groups[key] for key in self.vault_preview.selection]
+        counts, _ = self.vault_preview.totals()
+        delete_dirs = sum(g.deleted_dirs for g in groups)
+        delete_files = counts["delete"] - delete_dirs
         self.preview_summary.setText(
             f"新增 {counts['add']:,} · 更新 {counts['update']:,} · "
             f"删除 {counts['delete']:,}（{delete_files:,} 文件 · {delete_dirs:,} 文件夹） · "
             f"跳过 {counts['skip']:,}"
         )
-        if plan.needs_deploy:
+        if self.vault_preview.can_sync():
             self.set_status(
                 f"预览完成。将删除 {delete_files} 个目标文件和 {delete_dirs} 个目标文件夹。",
                 "warning" if counts["delete"] else "success",
             )
-        else:
+        elif groups:
             self.set_status("所有选定组件在本次分析中一致。", "success")
+        else:
+            self.set_status("请勾选本轮要同步的仓库。")
+        self.refresh_actions()
 
     def _reset_finalize_confirmation(self) -> None:
         blocker = QSignalBlocker(self.finalize_confirm)
@@ -1480,9 +1499,10 @@ class DistributionPage(FeaturePage):
         )
         self.analyze_button.setEnabled(valid_request)
         self.execute_button.setEnabled(
-            valid_request and not pending and not self._external_recovery_pending
+            valid_request and bool(self._execution_paths()) and not pending and not self._external_recovery_pending
             and not self._recovery_blocked
         )
+        self.vault_preview.model.editable = available and self.plan is not None
         cancellable = self.task_cancellable()
         self.cancel_button.setVisible(cancellable)
         self.cancel_button.setEnabled(cancellable)
@@ -1643,7 +1663,7 @@ class ComSyncPage(DistributionPage):
         super().refresh_actions()
         if hasattr(self, "execute_button"):
             self.execute_button.setText(
-                "同步并打开" if len(self._selected_target_paths()) == 1 else "同步所选")
+                "同步并打开" if len(self._execution_paths()) == 1 else "同步所选")
         if hasattr(self, "component_boxes") and "templater" in self.component_boxes:
             self.component_boxes["templater"].setEnabled(
                 not self._global_busy and not self._task_active and not self.component_boxes["file"].isChecked())

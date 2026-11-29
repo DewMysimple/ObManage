@@ -23,6 +23,7 @@ class TaskConfirmation:
     details: str = ""
     approve_text: str = "确认同步"
     payload: Any = None
+    initial_selection: frozenset[str] | None = None
 
 
 class PendingConfirmation:
@@ -31,7 +32,7 @@ class PendingConfirmation:
         self._answered = threading.Event()
         self._approved = False
 
-    def resolve(self, approved: bool) -> None:
+    def resolve(self, approved: bool | frozenset[str]) -> None:
         if not self._answered.is_set():
             self._approved = approved
             self._answered.set()
@@ -44,7 +45,7 @@ class ConfirmationExchange:
         self._notify = notify
         self._cancel = cancel_event
 
-    def ask(self, prompt: TaskConfirmation) -> bool:
+    def ask(self, prompt: TaskConfirmation) -> bool | frozenset[str]:
         if self._cancel.is_set():
             return False
         pending = PendingConfirmation(prompt)
@@ -52,29 +53,33 @@ class ConfirmationExchange:
         while not pending._answered.wait(0.05):
             if self._cancel.is_set():
                 return False
-        return pending._approved and not self._cancel.is_set()
+        return False if self._cancel.is_set() else pending._approved
 
 
 @dataclass(frozen=True)
 class ConfirmableOperation:
     run: Callable[[threading.Event, Callable[[Progress], None],
-                   Callable[[TaskConfirmation], bool]], Any]
+                   Callable[[TaskConfirmation], bool | frozenset[str]]], Any]
 
 
 class ConfirmationDialog(QDialog):
     def __init__(self, prompt: TaskConfirmation, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle(prompt.title)
+        self.review = None
         layout = QVBoxLayout(self)
         summary = QLabel(prompt.summary)
+        self.summary = summary
         summary.setWordWrap(True)
         layout.addWidget(summary)
         if prompt.details:
             details = QPlainTextEdit(prompt.details, readOnly=True)
+            self.details = details
             details.setAccessibleName("同步目标与范围")
             layout.addWidget(details)
         buttons = QDialogButtonBox()
         approve = buttons.addButton(prompt.approve_text, QDialogButtonBox.ButtonRole.AcceptRole)
+        self.approve = approve
         reject = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
         approve.setAutoDefault(False)
         reject.setDefault(True)
@@ -82,6 +87,20 @@ class ConfirmationDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.resize(620, 340 if prompt.details else 170)
+
+    def add_review(self, review, update):
+        self.review = review
+        if hasattr(self, "details"):
+            self.details.setMaximumHeight(82)
+        self.layout().insertWidget(self.layout().count() - 1, review, 1)
+        review.selection_changed.connect(update)
+        update()
+        self.resize(720, 475)
+
+    def decision(self):
+        if self.review is None:
+            return True
+        return self.review.selection
 
 
 class FeatureWorker(QThread):
