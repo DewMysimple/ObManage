@@ -15,7 +15,7 @@ from ..vault_scope import VaultScope, path_key
 
 _ACTIONS = (("新增", ("add", "mkdir")), ("更新", ("update", "rename")),
             ("删除", ("delete", "rmdir")), ("打包", ("archive",)), ("目录", ("directory",)),
-            ("跳过", ("skip",)), ("排除", ("exclude",)), ("异常", ("error",)))
+            ("跳过", ("skip",)), ("排除", ("exclude",)), ("待同步", ("defer",)), ("异常", ("error",)))
 WRITE_ACTIONS = {"add", "mkdir", "update", "rename", "delete", "rmdir"}
 
 
@@ -171,6 +171,7 @@ class VaultPreview(QWidget):
         bar = QHBoxLayout()
         self.back = QPushButton("‹  仓库列表")
         self.back.setObjectName("TextButton")
+        self.back.setStyleSheet("min-height: 24px;")
         self.back.clicked.connect(self.overview)
         bar.addWidget(self.back)
         self.caption = QLabel()

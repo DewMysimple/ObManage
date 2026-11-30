@@ -66,7 +66,7 @@ class SyncPlan:
 
     @property
     def counts(self) -> dict[str, int]:
-        counts = dict.fromkeys(("add", "update", "rename", "delete", "skip", "exclude", "mkdir", "rmdir", "error"), 0)
+        counts = dict.fromkeys(("add", "update", "rename", "delete", "skip", "exclude", "mkdir", "rmdir", "error", "defer"), 0)
         counts.update(Counter(item.action for item in self.items))
         return counts
 
@@ -75,8 +75,12 @@ class SyncPlan:
         return sum(item.size for item in self.items if item.action in ("add", "update"))
 
     @property
+    def pending_settings(self) -> list[str]:
+        return [item.relative_path for item in self.items if item.action == "defer"]
+
+    @property
     def has_changes(self) -> bool:
-        return any(item.action not in ("skip", "exclude", "error") for item in self.items)
+        return any(item.action not in ("skip", "exclude", "error", "defer") for item in self.items)
 
     @property
     def can_execute(self) -> bool:
@@ -115,3 +119,18 @@ class SyncResult:
     renamed_items: int = 0
     preflight_failed: bool = False
     target_root: dict | None = field(default=None, repr=False)
+    pending_reasons: dict[str, str] = field(default_factory=dict)
+    pending_deletions: int = 0
+
+    @property
+    def pending_settings(self) -> list[str]:
+        return sorted(self.pending_reasons)
+
+    def pending_details(self) -> list[str]:
+        return [f"{name}（{self.pending_reasons[name]}）" for name in self.pending_settings]
+
+    def pending_summary(self) -> str:
+        message = f"{len(self.pending_reasons):,} 个 Obsidian 配置已变化或被占用，留待下次同步。"
+        if self.pending_deletions:
+            message += f"本轮保留 {self.pending_deletions:,} 个待删除项目。"
+        return message

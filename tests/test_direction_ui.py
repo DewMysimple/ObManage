@@ -93,6 +93,27 @@ def analyze_changes(app, widget):
     assert widget.sync_button.isEnabled()
 
 
+def test_active_workspace_progress_and_pending_path_are_visible(application, directional_window):
+    widget, local, portable = directional_window
+    name = ".obsidian/workspace.json"
+    for root in (local, portable):
+        (root / ".obsidian").mkdir()
+        (root / name).write_bytes(b"same")
+    (local / "saved.md").write_bytes(b"copied")
+    (portable / "old.md").write_bytes(b"kept")
+    analyze_changes(application, widget)
+    (portable / name).write_bytes(b"currently open")
+    widget.sync_button.click()
+    wait_for_idle(application, widget)
+    assert widget.last_result.status == "pending"
+    assert widget._status_kind == "warning" and "留待下次同步" in widget.status_label.text()
+    assert name in widget.current_file.toolTip() and "1 个待删除项目" in widget.status_label.text()
+    assert (portable / "saved.md").read_bytes() == b"copied" and (portable / "old.md").exists()
+    entries = [json.loads(line) for line in (widget.state_dir / "operations.jsonl").read_text("utf-8").splitlines()]
+    task = next(e["task"] for e in entries if e["message"] == f"待同步配置：{name}（目标内容与预览不同）")
+    assert [e for e in entries if e["task"] == task][-1]["level"] == "warning"
+
+
 def test_direction_buttons_keep_endpoint_rows_and_name_target(directional_window):
     widget, local, portable = directional_window
     assert widget._paths() == (str(local), str(portable))

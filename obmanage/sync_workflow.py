@@ -56,6 +56,14 @@ def preview_copy(plan: SyncPlan) -> SyncPlan:
                    errors=list(plan.errors), context={})
 
 
+def _check_no_changes(engine, plan, cancel, progress):
+    pending = engine.validate_plan(plan, cancel=cancel, progress=progress, report_pending=True)
+    if pending:
+        skipped = sum(i.action == "skip" and i.relative_path not in pending for i in plan.items)
+        return SyncResult("pending", skipped_files=skipped, pending_reasons=pending)
+    return plan
+
+
 def run_sync(
     engine: SyncEngine,
     request: SyncRequest,
@@ -86,7 +94,7 @@ def run_sync(
             scope = request.scheduled_scope
             plan = engine.select_vaults(plan, scope.selected, bound_layout=scope.layout)
             if not plan.has_changes and not plan.context.get("validated"):
-                engine.validate_plan(plan, cancel=cancel, progress=progress)
+                return _check_no_changes(engine, plan, cancel, progress)
     else:
         if (request.intent is not SyncIntent.MANUAL or request.deep or plan.mode != request.mode
                 or not engine.prepared(plan) or not plan.can_execute):
@@ -98,7 +106,7 @@ def run_sync(
             if roots["pair_id"] != plan.context.get("base_pair_id"):
                 raise SyncError("预览后路径、方向或磁盘已改变，请重新预览变更。")
         if not plan.has_changes:
-            engine.validate_plan(plan, cancel=cancel, progress=progress)
+            return _check_no_changes(engine, plan, cancel, progress)
     if cancel.is_set():
         raise SyncCancelled()
     can_choose = (request.intent is SyncIntent.MANUAL and request.reviewed_plan is None and plan.can_select_vaults)
@@ -117,8 +125,7 @@ def run_sync(
             if not plan.can_execute:
                 return plan
             if not plan.has_changes:
-                engine.validate_plan(plan, cancel=cancel, progress=progress)
-                return plan
+                return _check_no_changes(engine, plan, cancel, progress)
     if cancel.is_set():
         raise SyncCancelled()
     require_recovery_clear(engine.state_dir)
@@ -155,5 +162,7 @@ def confirmation_text(request: SyncRequest, plan: SyncPlan, *, counts=None,
         if plan.selected_vaults is not None or selected is not None:
             warning = "所选范围的有效来源为空，继续会清除这些目标中的预览内容。"
         summary = f"{warning}\n\n{summary}"
+    if counts.get("defer"):
+        summary += f"\n{counts['defer']:,} 个活动配置及本轮删除留待下次同步。"
     details = f"来源 · {request.source_name}\n{plan.source}\n\n目标 · {request.target_name}\n{plan.target}"
     return title, summary, details, approve

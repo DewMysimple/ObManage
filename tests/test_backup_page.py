@@ -244,6 +244,33 @@ def test_reviewed_backup_applies_visible_changes_without_dialog(application, tmp
         dispose(application, window)
 
 
+def test_open_vault_backup_reports_pending_setting_and_keeps_video(application, tmp_path):
+    local, portable = tmp_path / "local", tmp_path / "portable"
+    name = ".obsidian/workspace.json"
+    for root in (local, portable):
+        put(root, name, b"same")
+    put(portable, "note.md", b"new")
+    old = put(local, "old.md", b"old")
+    video = put(local, "keep.mp4", b"video")
+    window = MainWindow(tmp_path / "state")
+    try:
+        window._show_page("vault_backup")
+        page = window.pages["vault_backup"]
+        page.local_picker.set_value(str(local))
+        page.portable_picker.set_value(str(portable))
+        page.set_direction("to_local")
+        page.analyze_button.click()
+        wait_until(application, lambda: not window.busy)
+        put(local, name, b"open workspace")
+        page.execute_button.click()
+        wait_until(application, lambda: not window.busy)
+        assert page.last_result.status == "pending" and page._status_kind == "warning"
+        assert name in page.status_label.toolTip() and "1 个待删除项目" in page.status_label.text()
+        assert (local / "note.md").read_bytes() == b"new" and old.exists() and video.exists()
+    finally:
+        dispose(application, window)
+
+
 def test_empty_non_video_source_has_one_confirmation_and_preserves_videos(application, tmp_path):
     local, portable = tmp_path / "local", tmp_path / "portable"
     local.mkdir()

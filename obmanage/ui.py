@@ -99,6 +99,7 @@ ACTION_NAMES = {
     "mkdir": "新增文件夹",
     "rmdir": "删除文件夹",
     "error": "无法处理",
+    "defer": "待下次同步",
 }
 ACTION_COLORS = {
     "add": "#27735B",
@@ -111,7 +112,7 @@ ACTION_COLORS = {
     "error": "#AD5748",
 }
 FILTERS = (
-    ("待执行", {"add", "mkdir", "update", "rename", "delete", "rmdir", "error"}),
+    ("待执行", {"add", "mkdir", "update", "rename", "delete", "rmdir", "error", "defer"}),
     ("全部", None),
     ("新增", {"add", "mkdir"}),
     ("更新", {"update", "rename"}),
@@ -199,6 +200,8 @@ class PlanTableModel(QAbstractTableModel):
             return f"仅从{self.target_name}删除"
         if item.action == "skip":
             return "跳过 · 无需修改"
+        if item.action == "defer":
+            return "待下次同步"
         if item.action == "error":
             return "无法处理"
         verb = {"add": "新增", "mkdir": "新建文件夹", "update": "覆盖更新", "rename": "重命名"}.get(item.action, item.action)
@@ -816,7 +819,7 @@ class MainWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(35)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.fit_columns()
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1911,7 +1914,15 @@ class MainWindow(QMainWindow):
             f"更新 {counts['update']}，重命名 {counts.get('rename', 0)}，删除 {counts['delete']} 文件 / {counts['rmdir']} 文件夹，"
             f"跳过 {counts['skip']}，待复制 {format_bytes(plan.bytes_to_copy)}。"
         )
+        if counts["defer"]:
+            for path in plan.pending_settings:
+                self._log(f"待同步配置：{path}", level="warning")
         if not plan.has_changes:
+            if counts["defer"]:
+                self._set_status(f"{counts['defer']:,} 个活动配置待同步，可在保存完成后重新预览。", "warning")
+                self.empty_title.setText("配置待同步")
+                self.empty_detail.setText("点击仓库查看正在变化的配置。")
+                return
             self._set_status(f"本轮扫描中{target_name}与{source_name}一致，待复制 0 字节。", "success")
             self.empty_title.setText("两端已经一致")
             self.empty_detail.setText("没有需要同步的变化。")
@@ -1924,6 +1935,8 @@ class MainWindow(QMainWindow):
             return
         if self._reviewed_plan is not None:
             hint = "同步时需确认清空目标。" if would_empty_target(plan) else f"点击“同步到{target_name}”即可执行。"
+            if counts["defer"]:
+                hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
             self._set_status(f"预览已就绪。{hint}", "success")
         self._refresh_actions()
 
@@ -1970,6 +1983,13 @@ class MainWindow(QMainWindow):
             self._log(f"同步成功：{summary} {source_name}只读取，未覆盖或删除；用时 {result.duration_seconds:.1f} 秒。")
             if not self.isVisible():
                 self._notify(f"{target_name}更新完成", f"{summary} {source_name}只读取，未覆盖或删除。")
+        elif result.status == "pending":
+            message = result.pending_summary()
+            self._set_status(message, "warning")
+            self.current_file.setToolTip(summary + "\n" + "\n".join(result.pending_details()))
+            self._log(f"{summary} {message}", level="warning")
+            if not self.isVisible():
+                self._notify(f"{target_name}有配置待同步", message, warning=True)
         elif result.status == "cancelled":
             self._set_status(f"已取消更新{target_name}，已完成部分保留；{source_name}只读取。请重新分析。", "warning")
             self._log(f"同步已取消：{summary}")
@@ -1984,6 +2004,8 @@ class MainWindow(QMainWindow):
             self._notify(f"{target_name}更新未完成", result.errors[0] if result.errors else "请查看日志。", warning=True)
         for error in result.errors:
             self._log(error, level="error")
+        for detail in result.pending_details():
+            self._log(f"待同步配置：{detail}", level="warning")
         self.preview_title.setText(f"本轮执行前记录 · 操作位置：{target_name}")
         self.paths_panel.setToolTip(f"上方保留本轮执行前的记录，操作位置为{target_name}。")
 
@@ -2136,7 +2158,7 @@ class MainWindow(QMainWindow):
         issues = getattr(payload, "issues", ()) or getattr(getattr(payload, "choices", None), "issues", ())
         level = ("cancelled" if result_status == "cancelled" else
                  "error" if status == "error" or errors or result_status in ("failed", "error", "partial") else
-                 "warning" if issues else "success")
+                 "warning" if issues or getattr(payload, "pending_settings", ()) else "success")
         label = {"success": "任务完成。", "error": "任务未完成，请查看本次任务记录。",
                  "cancelled": "任务已取消。", "warning": "任务返回了提示或不完整结果，请查看本次任务记录。"}[level]
         self._log(label, feature=context[0], event=context[1], task=context[2], level=level)

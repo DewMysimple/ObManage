@@ -47,6 +47,28 @@ def preview(engine, source, target, mode="mirror"):
     return replace(request, intent=SyncIntent.MANUAL, reviewed_plan=plan)
 
 
+def test_monitored_source_rechecks_only_touched_setting_after_observer_breaks(reviewed):
+    engine, source, target, pools = reviewed
+    for root in (source, target):
+        (root / ".obsidian").mkdir()
+        (root / ".obsidian/workspace.json").write_bytes(b"same")
+    request = preview(engine, source, target)
+    setting = source / ".obsidian/workspace.json"
+    touched = False
+    def save(event):
+        nonlocal touched
+        if event.phase == "copied" and not touched:
+            touched = True
+            state = setting.stat()
+            os.utime(setting, ns=(state.st_atime_ns, state.st_mtime_ns + 5_000_000_000))
+    metrics = ScanMetrics(detail_phases=frozenset(("barrier_source",)))
+    with metrics.activate():
+        result = run_sync(engine, request, Event(), save)
+    assert touched and result.status == "success" and result.deleted_files == 1, result.errors
+    assert metrics.report()["scopes"]["barrier_source"]["hash_files"] == 1
+    assert pools and not pools[0].pending
+
+
 @pytest.mark.parametrize("mode", ["mirror", "no_video"])
 def test_click_walks_source_once_and_reuses_quiet_files(reviewed, mode):
     engine, source, target, pools = reviewed

@@ -38,6 +38,8 @@ from .paths import (assert_plain_chain, canonical, checked_child, checked_child_
                     validate_roots, validate_state_separation)
 from .store import BaselineStore
 from .source_recheck import SourceRecheck
+from .settings_recheck import (FileChanged, SettingsRecheck, is_live_setting, replaced_setting,
+                               same_object, sharing_violation)
 from .vault_scope import VaultLayout, path_key
 
 HASH_PROGRESS_INTERVAL = 0.08
@@ -94,16 +96,17 @@ def _key(relative: str) -> str:
 
 
 def _matching_baselines(records, source_by_key, target_by_key):
-    matched, stale_paths = set(), []
-    for path, (source, target, _digest) in records.items():
+    matched, stale_paths = {}, []
+    for path, (source, target, digest) in records.items():
         key = _key(path)
         if (key in source_by_key and source == source_by_key[key]
                 and key in target_by_key and target == target_by_key[key]):
-            matched.add(key)
+            matched[key] = digest
         else:
             stale_paths.append(path)
     # Retiring one spelling also retires all case-only aliases in the store.
-    matched.difference_update(_key(path) for path in stale_paths)
+    for path in stale_paths:
+        matched.pop(_key(path), None)
     return matched, stale_paths
 
 
@@ -133,7 +136,41 @@ def _require_manifest(expected: Mapping[str, Mapping], current: Mapping[str, Map
     raise SyncError(
         f"{message} {side}根目录 {json.dumps(root, ensure_ascii=False)}；"
         f"检测到 {len(changed)} 项快照变化：" + " | ".join(details) + omitted
-        + "。这是路径或元数据变化，不代表已确认正文变化；请停止相关编辑或自动写入后重新扫描。")
+        + "。这是路径或元数据变化，不代表已确认正文变化。请重新预览列出的项目。")
+
+
+def _check_inventory(plan, side, expected, observed, cancel, message):
+    if observed == expected:
+        return
+    settings = plan.context.get("settings_recheck")
+    if settings is not None:
+        for name, current in observed.items():
+            before = expected.get(name)
+            if before != current and settings.accepts(side, name, before, current, cancel, _hash_file):
+                expected[name] = current
+                # The exFAT observer may have supplied just the dirty part of the source.
+                plan.context[side + "_entries"][name] = current
+    _require_manifest(expected, observed, root=getattr(plan, side),
+                      side="源端" if side == "source" else "目标端", message=message)
+
+
+def _settings_execution_plan(plan, *, allow_pending):
+    if "settings_digests" not in plan.context or not plan.vaults.roots:
+        return plan
+    # Each execution owns its refreshed observations. A scoped or retried plan
+    # must never inherit another execution's pending files or published hashes.
+    context = dict(plan.context)
+    for key in ("source_entries", "target_entries"):
+        context[key] = context[key].copy()
+    working = replace(plan, context=context)
+    context["settings_recheck"] = SettingsRecheck(working, allow_pending=allow_pending)
+    return working
+
+
+def _forget_pending(store, plan, names):
+    if names:
+        store.invalidate([(pid, name) for pid in (plan.pair_id, plan.context["reverse_pair_id"])
+                          for name in names])
 
 
 @measured("inventory")
@@ -219,7 +256,7 @@ def _require_current_source(plan, cancel, progress, phase_name, message, source_
         if "" in dirty:
             count("source_full_rechecks")
             actual, _ = _scan(plan.source, cancel, progress, mode=plan.mode)
-            _require_manifest(expected, actual, root=plan.source, side="源端", message=message)
+            _check_inventory(plan, "source", expected, actual, cancel, message)
             return
 
         # A broken directory lease may mean a replaced subtree. Re-read it
@@ -262,7 +299,7 @@ def _require_current_source(plan, cancel, progress, phase_name, message, source_
             if state is not None:
                 observed[name] = state
             count("source_rechecked_paths")
-        _require_manifest(partial_expected, observed, root=plan.source, side="源端", message=message)
+        _check_inventory(plan, "source", partial_expected, observed, cancel, message)
         count("source_reused_skipped_files", len(source_cache.skipped)
               - sum(name in source_cache.skipped for name in partial_expected))
         count("source_selective_checks")
@@ -271,6 +308,38 @@ def _require_current_source(plan, cancel, progress, phase_name, message, source_
 def _hash_side(side, *args):
     with phase(side + "_sha256"):
         return _hash_file(*args)
+
+
+def _observe_setting(plan, relative, cancel, progress, pool):
+    """Read the preview versions. A writer may save between enumeration and this read."""
+    source = plan.context["source_entries"]
+    target = plan.context["target_entries"]
+    for attempt in range(2):
+        _cancelled(cancel)
+        paths = []
+        for root, entries in ((plan.source, source), (plan.target, target)):
+            path, current = checked_child_snapshot(root, relative)
+            expected = entries.get(relative)
+            if current != expected:
+                if not same_object(expected, current):
+                    if replaced_setting(expected, current):
+                        return None, None
+                    raise SyncError(f"预览期间配置的路径或身份发生变化：{relative}")
+                entries[relative] = current
+            paths.append(path)
+        try:
+            if relative not in target:
+                return _hash_side("source", paths[0], source[relative], cancel, progress, relative), None
+            if relative not in source:
+                return None, _hash_side("target", paths[1], target[relative], cancel, progress, relative)
+            return _hash_pair(paths[0], source[relative], paths[1], target[relative],
+                              cancel, progress, relative, pool)
+        except (FileChanged, OSError) as exc:
+            if isinstance(exc, OSError) and not sharing_violation(exc, paths):
+                raise
+            if attempt:
+                # No proof for this version. The file stays out of the write plan.
+                return None, None
 
 
 def _protected_directory_keys(excluded: dict[str, dict]) -> set[str]:
@@ -322,7 +391,7 @@ def _excluded_plan_items(source: dict[str, dict], target: dict[str, dict]) -> li
 def _require_state(path: str, expected: dict | None, message: str) -> None:
     actual = snapshot(path)
     if actual != expected:
-        raise SyncError(f"{message}，请重新分析差异：{path}")
+        raise FileChanged(path, f"{message}，请重新分析差异：{path}")
 
 
 def _hash_file(path: str, expected: dict, cancel: threading.Event | None,
@@ -334,7 +403,7 @@ def _hash_file(path: str, expected: dict, cancel: threading.Event | None,
         opened = os.fstat(stream.fileno())
         if (opened.st_ino, opened.st_dev, opened.st_size, opened.st_mtime_ns) != (
                 expected["inode"], expected["device"], expected["size"], expected["mtime_ns"]):
-            raise SyncError(f"打开文件时内容已改变：{relative_path}")
+            raise FileChanged(path, f"打开文件时内容已改变：{relative_path}")
         def report(read_bytes):
             _emit(progress, "hash", relative_path=relative_path,
                   message="正在校验内容", completed_bytes=read_bytes, total_bytes=expected["size"])
@@ -343,7 +412,7 @@ def _hash_file(path: str, expected: dict, cancel: threading.Event | None,
         closed = os.fstat(stream.fileno())
         if (closed.st_size, closed.st_mtime_ns, closed.st_ctime_ns) != (
                 opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns):
-            raise SyncError(f"校验期间文件发生变化：{relative_path}")
+            raise FileChanged(path, f"校验期间文件发生变化：{relative_path}")
     _cancelled(cancel)
     _require_state(path, expected, "校验期间文件已改变")
     if read_bytes != expected["size"]:
@@ -611,6 +680,8 @@ class SyncEngine:
                 context["reverse_pair_id"], mode
             )
             context["mode"] = mode
+            if for_review or for_execution:
+                context["settings_digests"] = {}
             self._check_state_location(context["source"], context["target"])
             plan.source, plan.target = context["source"], context["target"]
             plan.pair_id = context["pair_id"]
@@ -644,6 +715,9 @@ class SyncEngine:
                 else:
                     self._validate_analysis_manifests(plan, cancel)
                     context["validated"] = True
+            if "settings_digests" in context:
+                _forget_pending(store, plan, {n for n, pair in context["settings_digests"].items()
+                                              if pair == (None, None)})
             _emit(progress, "done" if not defer_final else "compare",
                   message="差异分析完成" if not defer_final else "内容比较完成，等待集合复核",
                   completed_files=len(plan.items), total_files=len(plan.items))
@@ -662,10 +736,22 @@ class SyncEngine:
 
     @measured("final_revalidation")
     def _validate_analysis_manifests(self, plan, cancel):
-        for key, side, root, entries in (("source", "源端", plan.source, plan.context["source_entries"]),
-                                       ("target", "目标端", plan.target, plan.context["target_entries"])):
-            _require_manifest(entries, _scan_side("analysis_final_" + key, root, cancel, None, mode=plan.mode)[0],
-                root=root, side=side, message="分析期间目录内容发生变化，请重新分析差异。")
+        context = plan.context
+        settings = None
+        if "settings_digests" in context:
+            settings = context["settings_recheck"] = SettingsRecheck(plan, allow_pending=True)
+        try:
+            for side in ("source", "target"):
+                entries, _ = _scan_side("analysis_final_" + side, getattr(plan, side), cancel, None, mode=plan.mode)
+                _check_inventory(plan, side, context[side + "_entries"], entries, cancel,
+                                 "分析期间目录内容发生变化，请重新分析差异。")
+            if settings and settings.pending:
+                for name in settings.pending:
+                    context["settings_digests"][name] = (None, None)
+                plan.items = [replace(i, action="defer", reason=settings.pending[i.relative_path])
+                              if i.relative_path in settings.pending else i for i in plan.items]
+        finally:
+            context.pop("settings_recheck", None)
 
     @measured("planning")
     def _plan_from_manifests(self, plan, source_entries, target_entries,
@@ -692,7 +778,7 @@ class SyncEngine:
             reverse_pair = context["reverse_pair_id"]
             if deep:
                 store.reset_pair(plan.pair_id, reverse_pair)
-                baseline_keys, reverse_keys = set(), set()
+                baseline_keys, reverse_keys = {}, {}
             else:
                 source_by_key = {_key(path): state for path, state in source_entries.items()}
                 target_by_key = {_key(path): state for path, state in target_entries.items()}
@@ -718,11 +804,24 @@ class SyncEngine:
                 + len(excluded_items)
             )
             source_reads, target_reads = ReadScope(plan.source), ReadScope(plan.target)
+            settings_digests = context.get("settings_digests")
             for relative, src in sorted(source_entries.items()):
                 _cancelled(cancel)
                 key = _key(relative)
                 target_name = context["target_names"].get(key, relative)
                 dst = target_entries.get(target_name)
+                # Bind exact spellings and a shared parent. A directory being renamed
+                # or removed cannot carry a deferred setting along with it.
+                watch_setting = (settings_digests is not None and src["kind"] == "file"
+                                 and (dst is None or dst["kind"] == "file") and relative == target_name
+                                 and is_live_setting(relative, plan.vaults)
+                                 and target_entries.get(relative.rpartition("/")[0], {}).get("kind") == "dir")
+                digests = None
+                if watch_setting:
+                    cached = baseline_keys.get(key) or reverse_keys.get(key)
+                    digests = (cached, cached) if cached else _observe_setting(plan, relative, cancel, progress, hash_pool)
+                    settings_digests[relative] = digests
+                    src, dst = source_entries[relative], target_entries.get(target_name)
                 if (dst is not None and src["kind"] == dst["kind"] and os.name == "nt"
                         and relative.rsplit("/", 1)[-1] != target_name.rsplit("/", 1)[-1]
                         and not (src["kind"] == "dir"
@@ -737,6 +836,8 @@ class SyncEngine:
                     if dst is not None:
                         continue
                     item = PlanItem("mkdir", relative, reason="创建空目录或父目录")
+                elif digests == (None, None):
+                    item = PlanItem("defer", relative, src["size"], "配置正在写入或被占用，留待下次同步")
                 elif dst is None:
                     item = PlanItem("add", relative, src["size"], "目标中不存在")
                 elif key in baseline_keys:
@@ -751,11 +852,10 @@ class SyncEngine:
                 elif src["size"] != dst["size"]:
                     item = PlanItem("update", relative, src["size"], "文件大小不同，以源端为准")
                 else:
-                    src_path = source_reads.child(relative)
-                    dst_path = target_reads.child(target_name)
-                    src_digest, dst_digest = _hash_pair(
-                        src_path, src, dst_path, dst, cancel, progress, relative, hash_pool
-                    )
+                    if digests is None:
+                        digests = _hash_pair(source_reads.child(relative), src, target_reads.child(target_name),
+                                             dst, cancel, progress, relative, hash_pool)
+                    src_digest, dst_digest = digests
                     if src_digest == dst_digest:
                         store.save(plan.pair_id, relative, src, dst, src_digest)
                         item = PlanItem("skip", relative, src["size"], "SHA-256 内容相同")
@@ -777,8 +877,17 @@ class SyncEngine:
                     if (dst["kind"] == "dir"
                             and _key(relative) in protected_target_directories):
                         continue
-                    plan.items.append(PlanItem("rmdir" if dst["kind"] == "dir" else "delete",
-                                               relative, dst["size"], "源端已不存在"))
+                    action = "rmdir" if dst["kind"] == "dir" else "delete"
+                    reason = "源端已不存在"
+                    if (settings_digests is not None and dst["kind"] == "file"
+                            and is_live_setting(relative, plan.vaults)
+                            and source_entries.get(relative.rpartition("/")[0], {}).get("kind") == "dir"):
+                        digests = _observe_setting(plan, relative, cancel, progress, hash_pool)
+                        settings_digests[relative] = digests
+                        dst = target_entries[relative]
+                        if digests == (None, None):
+                            action, reason = "defer", "配置正在写入或被占用，留待下次同步"
+                    plan.items.append(PlanItem(action, relative, dst["size"], reason))
                     _emit(progress, "compare", relative_path=relative,
                           message="目标多余项目", completed_files=len(plan.items), total_files=total)
             plan.items.extend(excluded_items)
@@ -862,7 +971,7 @@ class SyncEngine:
         dst_path, target_state = checked_child_snapshot(plan.target, relative)
         target_expected = self._target_expected(plan, relative)
         if target_state != target_expected:
-            raise SyncError(f"复制前目标文件已改变，请重新分析差异：{dst_path}")
+            raise FileChanged(dst_path, f"复制前目标文件已改变，请重新分析差异：{dst_path}")
         root_checkpoint(False)
         temp_fd, temp_path = tempfile.mkstemp(
             prefix=".obmanage-", suffix=".tmp", dir=native(os.path.dirname(dst_path))
@@ -937,7 +1046,7 @@ class SyncEngine:
             )
             pending.source_path = source_path
             if source_state != pending.expected:
-                raise SyncError(
+                raise FileChanged(source_path,
                     f"复制前源文件已改变，请重新分析差异：{source_path}"
                 )
             with open(native(source_path), "rb") as source:
@@ -946,7 +1055,7 @@ class SyncEngine:
                 expected = pending.expected
                 if (opened.st_ino, opened.st_dev, opened.st_size, opened.st_mtime_ns) != (
                         expected["inode"], expected["device"], expected["size"], expected["mtime_ns"]):
-                    raise SyncError(f"打开源文件时文件已改变：{relative}")
+                    raise FileChanged(source_path, f"打开源文件时文件已改变：{relative}")
 
                 def remember_progress(copied_bytes: int) -> None:
                     pending.written_bytes = copied_bytes
@@ -961,7 +1070,7 @@ class SyncEngine:
                 finished = os.fstat(source.fileno())
                 if (finished.st_size, finished.st_mtime_ns, finished.st_ctime_ns) != (
                         opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns):
-                    raise SyncError(f"复制期间源文件发生变化：{relative}")
+                    raise FileChanged(source_path, f"复制期间源文件发生变化：{relative}")
                 source_atime_ns = finished.st_atime_ns
             # Closing flushes Python's buffer before the write-back hash. The
             # registered temp remains the only target-side object touched.
@@ -1026,6 +1135,7 @@ class SyncEngine:
         """Read back, atomically replace, and publish one staged file."""
         relative = pending.item.relative_path
         expected = pending.expected
+        settings = plan.context.get("settings_recheck")
         temp_path = pending.temp_path
         temp_state = pending.temp_state
         if temp_state is None:
@@ -1067,7 +1177,9 @@ class SyncEngine:
             root_checkpoint(False)
             checked_target, target_state = checked_child_snapshot(plan.target, relative)
             if checked_target != pending.target_path or target_state != pending.target_expected:
-                raise SyncError(f"提交前目标文件已改变，请重新分析差异：{pending.target_path}")
+                raise FileChanged(pending.target_path, f"提交前目标文件已改变，请重新分析差异：{pending.target_path}")
+            if settings is not None:
+                settings.verify_target_content(relative, checked_target, target_state, cancel, _hash_file)
             _require_state(pending.source_path, expected, "提交前源文件已改变")
             with phase("atomic_publish"):
                 if pending.create_only:
@@ -1095,11 +1207,21 @@ class SyncEngine:
                     or dst_state["mtime_ns"] != staged_state["mtime_ns"]):
                 if _hash_file(pending.target_path, dst_state, cancel, None, relative) != pending.digest:
                     raise SyncError(f"提交后目标文件发生变化：{relative}")
-        _require_state(pending.source_path, expected, "提交后源文件已改变")
+        if settings is not None and relative in settings.digests:
+            _, current = checked_child_snapshot(plan.source, relative)
+            if current != expected:
+                if not settings.accepts("source", relative, expected, current, cancel, _hash_file):
+                    raise SyncError(f"提交后源文件已改变：{relative}")
+                plan.context["source_entries"][relative] = expected = current
+        else:
+            _require_state(pending.source_path, expected, "提交后源文件已改变")
         with phase("copy_baseline"):
-            store.finalize_copy(
-                plan.pair_id, relative, expected, dst_state, pending.digest, temp_path,
-            )
+            if settings is not None and relative in settings.pending:
+                store.unregister_temp(temp_path)
+            else:
+                store.finalize_copy(
+                    plan.pair_id, relative, expected, dst_state, pending.digest, temp_path,
+                )
         pending.temp_path = ""
         _emit(
             progress,
@@ -1157,6 +1279,56 @@ class SyncEngine:
         finally:
             self._cleanup_pending_copy(pending, store)
 
+    def _copy_reviewed_setting(self, plan, item, store, cancel, progress, result, root_checkpoint,
+                               expected_targets, total_bytes, total_files):
+        """Retry just this staged file once if a save races with the copy."""
+        settings = plan.context["settings_recheck"]
+        name = item.relative_path
+        totals = dict(total_copy_bytes=total_bytes, total_copy_files=total_files)
+        for attempt in range(2):
+            pending = None
+            copied_before = result.copied_files
+            try:
+                pending = self._start_copy(plan, item, store, cancel, root_checkpoint, None)
+                self._await_copy_temp(pending, cancel, progress, result, **totals)
+                if pending.digest != settings.digests[name][0]:
+                    settings.pending[name] = "来源内容与预览不同"
+                    return
+                state = self._verify_commit_copy(plan, pending, store, cancel, progress, result,
+                                                 root_checkpoint, **totals)
+                expected_targets[_key(name)] = state
+                settings.published(name, pending.digest)
+                return
+            except (FileChanged, OSError) as exc:
+                if result.copied_files != copied_before:
+                    raise
+                root_checkpoint(True)
+                rebound = False
+                endpoints = []
+                for side, entries, key in (("source", plan.context["source_entries"], name),
+                                           ("target", expected_targets, _key(name))):
+                    path, observed = checked_child_snapshot(getattr(plan, side), name)
+                    endpoints.append(path)
+                    before = entries.get(key)
+                    if before != observed:
+                        if not settings.accepts(side, name, before, observed, cancel, _hash_file):
+                            raise
+                        entries[key] = observed
+                        rebound |= isinstance(exc, FileChanged) and path == exc.path
+                if isinstance(exc, OSError) and sharing_violation(exc, endpoints, delete_target=endpoints[1]):
+                    settings.pending[name] = "文件被占用"
+                    return
+                if isinstance(exc, FileChanged) and exc.path in endpoints and name in settings.pending:
+                    return
+                if not rebound:
+                    raise
+                if attempt:
+                    settings.pending[name] = "复制期间连续保存"
+                    return
+            finally:
+                if pending is not None:
+                    self._cleanup_pending_copy(pending, store)
+
     def _verify_target(self, plan: SyncPlan, expected: dict[str, dict],
                        cancel: threading.Event | None) -> None:
         scanned, _excluded = _scan(
@@ -1164,6 +1336,7 @@ class SyncEngine:
         )
         if len(scanned) != len(expected):
             raise SyncError("目标目录在同步期间出现或丢失了项目，请重新分析差异。")
+        settings = plan.context.get("settings_recheck")
         # The scanner rejects colliding names. Equal counts and a match for every
         # observed key establish the full set without duplicating either inventory.
         for relative, current in scanned.items():
@@ -1172,23 +1345,32 @@ class SyncEngine:
                 raise SyncError("目标目录在同步期间出现或丢失了项目，请重新分析差异。")
             matches = identity(current) == identity(state) if state["kind"] == "dir" else current == state
             if not matches:
+                if settings is not None and settings.accepts("target", relative, state, current, cancel, _hash_file):
+                    expected[_key(relative)] = current
+                    continue
                 raise SyncError(f"目标项目在同步期间发生变化，请重新分析差异：{relative}")
         self._require_target_names(plan, scanned)
 
     @staticmethod
     def _require_target_names(plan: SyncPlan, entries: dict[str, dict]) -> None:
         protected = plan.context.get("protected_target_directories", set())
+        settings = plan.context.get("settings_recheck")
+        missing_pending = set()
+        if settings and settings.pending:
+            missing_pending = {n for n in settings.pending if _key(n) not in plan.context["target_names"]}
         scope = plan.context.get("vault_scope")
         if scope is not None:
             # A shared ancestor can retain its target spelling to protect a deselected subtree.
             names = {path_key(n): n.rpartition("/")[2] for n in entries}
             for name in plan.context["source_entries"]:
-                if (scope.includes(name, "rename") and not _inside_protected_directory(_key(name), protected)
+                if (name not in missing_pending and scope.includes(name, "rename")
+                        and not _inside_protected_directory(_key(name), protected)
                         and names.get(path_key(name)) != name.rpartition("/")[2]):
                     raise SyncError(f"目标文件名与所选预览不同，请重新分析差异：{name}")
             return
         for source_name in plan.context["source_entries"]:
-            if source_name not in entries and not _inside_protected_directory(_key(source_name), protected):
+            if (source_name not in entries and source_name not in missing_pending
+                    and not _inside_protected_directory(_key(source_name), protected)):
                 raise SyncError(f"目标文件名的大小写与源端不同，请重新分析差异：{source_name}")
 
     def _rename(self, plan: SyncPlan, item: PlanItem, expected: dict[str, dict],
@@ -1314,16 +1496,15 @@ class SyncEngine:
         """Observe both current inventories after checking scope and preparing local state."""
         context = plan.context
         revalidate_roots(context)
-        for key, side, label in (("source", "源端", "源"), ("target", "目标端", "目标")):
+        for key, label in (("source", "源"), ("target", "目标")):
             root = getattr(plan, key)
             capture = source_cache if key == "source" else None
             entries, excluded = _scan_side("preflight_" + key, root, cancel, progress, mode=plan.mode,
                                            capture=capture)
             if capture is not None:
                 capture.seal()
-            _require_manifest(context[key + "_entries"], entries,
-                              root=root, side=side,
-                              message=f"{label}目录在预览后发生变化，请重新分析差异。")
+            _check_inventory(plan, key, context[key + "_entries"], entries, cancel,
+                             f"{label}目录在预览后发生变化，请重新分析差异。")
             if key == "target" and excluded:
                 protected = _protected_directory_keys(excluded)
                 if any(item.action in ("rename", "rmdir") and _key(item.relative_path) in protected
@@ -1332,14 +1513,27 @@ class SyncEngine:
         context["validated"] = True
 
     def validate_plan(self, plan: SyncPlan, *, cancel: threading.Event | None = None,
-                      progress: ProgressCallback = None) -> None:
-        """Validate a preview without creating targets, temps or changing baselines."""
+                      progress: ProgressCallback = None, report_pending=False) -> dict[str, str] | None:
+        """Validate without writing either endpoint. Report busy settings for desktop no-op checks."""
         if not self._lock.acquire(blocking=False):
             raise SyncError("已有同步任务运行中。")
         try:
             with phase("execute_preflight"):
                 self._check_plan_scope(plan, cancel)
-                self._validate_plan(plan, cancel, progress)
+                working = _settings_execution_plan(plan, allow_pending=report_pending)
+                self._validate_plan(working, cancel, progress)
+                settings = working.context.get("settings_recheck")
+                if settings and settings.pending:
+                    if not report_pending:
+                        raise SyncError(f"配置仍待核对：{min(settings.pending)}")
+                    store = BaselineStore(self.state_dir)
+                    try:
+                        _forget_pending(store, plan, settings.pending)
+                    finally:
+                        store.close()
+                    return settings.pending
+                plan.context["validated"] = True
+                return {} if report_pending else None
         finally:
             self._lock.release()
 
@@ -1366,12 +1560,16 @@ class SyncEngine:
             result.errors.append("已有同步任务运行中。")
             return result
         store: BaselineStore | None = None
+        settings = None
         pinned = ExitStack()
         preflight_complete = False
         try:
             with phase("execute_preflight"):
                 self._check_plan_scope(plan, cancel)
+                if not create_only:
+                    plan = _settings_execution_plan(plan, allow_pending=True)
                 context = plan.context
+                settings = context.get("settings_recheck")
                 if create_only:
                     self.require_new_target(plan)
                     if allow_empty:
@@ -1390,18 +1588,24 @@ class SyncEngine:
                     # The next vault operation is deletion. Check the same spelling rule as
                     # the ordinary pre-delete barrier, then verify these exact live manifests.
                     self._require_target_names(plan, context["target_entries"])
-                expected_targets = {_key(path): state for path, state in context["target_entries"].items()}
                 source_cache = SourceRecheck.for_plan(plan)
                 if source_cache is not None:
                     pinned.callback(source_cache.close)
                 self._validate_plan(plan, cancel, progress, source_cache)
             preflight_complete = True
+            expected_targets = {_key(path): state for path, state in context["target_entries"].items()}
             self._execution_target_states = expected_targets
-            if registered:
+            if registered and not (settings and settings.pending):
                 deletions = self._recover_temps(plan, store, deletions, expected_targets, result,
                                                 cancel, progress, registered)
-            copy_items = [item for item in plan.items if item.action in ("add", "update")]
+            copy_items = [item for item in plan.items if item.action in ("add", "update")
+                          and not (settings and item.relative_path in settings.pending)]
             total_copy_bytes = sum(item.size for item in copy_items)
+            total_copy_files = len(copy_items)
+            settings_items = []
+            if settings and settings.digests:
+                settings_items = [item for item in copy_items if item.relative_path in settings.digests]
+                copy_items = [item for item in copy_items if item.relative_path not in settings.digests]
             if total_copy_bytes:
                 free = shutil.disk_usage(native(context["target_anchor"])).free
                 if free < total_copy_bytes:
@@ -1504,7 +1708,7 @@ class SyncEngine:
                                 progress,
                                 result,
                                 total_copy_bytes=total_copy_bytes,
-                                total_copy_files=len(copy_items),
+                                total_copy_files=total_copy_files,
                             )
                             following = (
                                 begin_copy(copy_items[index + 1])
@@ -1520,7 +1724,7 @@ class SyncEngine:
                                 result,
                                 root_checkpoint,
                                 total_copy_bytes=total_copy_bytes,
-                                total_copy_files=len(copy_items),
+                                total_copy_files=total_copy_files,
                             )
                             expected_targets[_key(item.relative_path)] = copied_state
                             pending_copies.remove(current)
@@ -1533,6 +1737,10 @@ class SyncEngine:
                         copy_pool.shutdown(wait=True, cancel_futures=True)
                     for pending in pending_copies:
                         self._cleanup_pending_copy(pending, store)
+                for item in settings_items:
+                    started_copy_files += 1
+                    self._copy_reviewed_setting(plan, item, store, cancel, progress, result, root_checkpoint,
+                                                expected_targets, total_copy_bytes, total_copy_files)
             result.skipped_files = counts["skip"]
             _cancelled(cancel)
             # A case-only rename retains content identity. Update its own and
@@ -1541,6 +1749,8 @@ class SyncEngine:
             if counts["rename"]:
                 baselines = store.records(plan.pair_id)
                 for item in (item for item in plan.items if item.action == "skip"):
+                    if settings is not None and item.relative_path in settings.pending:
+                        continue
                     record = baselines.get(item.relative_path)
                     if record is not None:
                         store.save(
@@ -1561,30 +1771,51 @@ class SyncEngine:
                                             "源目录在同步期间发生变化，已停止删除；请重新分析差异。", source_cache)
                     with phase("barrier_target"):
                         self._verify_target(plan, expected_targets, cancel)
+            if settings is not None and settings.pending:
+                result.pending_deletions = len(deletions)
+                deletions = []
             if deletions:
                 with phase("delete_stage"):
-                    for item in sorted(
+                    ordered = sorted(
                             deletions,
                             key=lambda item: (
                                 item.action == "rmdir", -item.relative_path.count("/")
-                            )):
+                            ))
+                    for index, item in enumerate(ordered):
                         _cancelled(cancel)
                         revalidate_roots(context, target_root=target_root)
                         relative = item.relative_path
                         if checked_child_snapshot(plan.source, relative)[1] is not None:
                             raise SyncError(f"源端重新出现此项目，已停止删除：{relative}")
                         target_path, actual = checked_child_snapshot(plan.target, relative)
-                        expected = context["target_entries"][relative]
+                        expected = expected_targets[_key(relative)]
                         if item.action == "delete":
                             if actual != expected:
-                                raise SyncError(f"待删除文件在预览后发生变化，已停止删除：{relative}")
-                            _mutate_target_file(
-                                target_path,
-                                expected,
-                                "待删除文件在预览后发生变化",
-                                lambda: os.unlink(native(target_path)),
-                                _WINDOWS_DELETE_READONLY_ERRORS,
-                            )
+                                if not settings or not settings.accepts("target", relative, expected, actual,
+                                                                        cancel, _hash_file):
+                                    raise SyncError(f"待删除文件在预览后发生变化，已停止删除：{relative}")
+                                if relative in settings.pending:
+                                    result.pending_deletions = len(ordered) - index
+                                    break
+                                expected = actual
+                            try:
+                                if settings is not None:
+                                    settings.verify_target_content(relative, target_path, expected, cancel, _hash_file)
+                                _mutate_target_file(
+                                    target_path, expected, "待删除文件在预览后发生变化",
+                                    lambda: os.unlink(native(target_path)), _WINDOWS_DELETE_READONLY_ERRORS)
+                            except (OSError, FileChanged) as exc:
+                                if not settings or relative not in settings.digests:
+                                    raise
+                                if isinstance(exc, OSError):
+                                    if not sharing_violation(exc, [target_path], delete_target=target_path):
+                                        raise
+                                elif exc.path != target_path:
+                                    raise
+                                reason = "目标文件被占用" if isinstance(exc, OSError) else "删除前配置已变化"
+                                settings.pending.setdefault(relative, reason)
+                                result.pending_deletions = len(ordered) - index
+                                break
                             result.deleted_files += 1
                             store.remove(plan.pair_id, relative)
                         else:
@@ -1612,9 +1843,10 @@ class SyncEngine:
                                             "同步结束时源目录发生变化，本次仅部分完成，请重新分析差异。", source_cache)
                     with phase("post_delete_target"):
                         self._verify_target(plan, expected_targets, cancel)
-            result.status = "success"
+            result.status = "pending" if settings is not None and settings.pending else "success"
             result.target_root = target_root
-            _emit(progress, "done", message="镜像同步完成", completed_bytes=result.copied_bytes,
+            _emit(progress, "done", message="等待下次同步活动配置" if result.status == "pending" else "镜像同步完成",
+                  completed_bytes=result.copied_bytes,
                   total_bytes=total_copy_bytes)
         except SyncCancelled as exc:
             result.status = "cancelled"
@@ -1626,7 +1858,18 @@ class SyncEngine:
         finally:
             pinned.close()
             if store is not None:
-                store.close()
+                try:
+                    if settings is not None and settings.pending:
+                        result.pending_reasons = dict(settings.pending)
+                        if result.skipped_files:
+                            result.skipped_files -= sum(i.action == "skip" and i.relative_path in settings.pending
+                                                        for i in plan.items)
+                        _forget_pending(store, plan, settings.pending)
+                except sqlite3.Error as exc:
+                    result.status = "failed"
+                    result.errors.append(str(exc))
+                finally:
+                    store.close()
             self.__dict__.pop("_execution_target_states", None)
             result.duration_seconds = time.monotonic() - started
             self._lock.release()

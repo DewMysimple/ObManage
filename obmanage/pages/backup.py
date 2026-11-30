@@ -46,7 +46,7 @@ from .vault_preview import VaultPreview, sync_groups
 
 
 BACKUP_FILTERS = (
-    ("待执行", {"add", "mkdir", "update", "rename", "delete", "rmdir", "error"}),
+    ("待执行", {"add", "mkdir", "update", "rename", "delete", "rmdir", "error", "defer"}),
     ("全部", None),
     ("新增", {"add", "mkdir"}),
     ("更新", {"update", "rename"}),
@@ -144,6 +144,8 @@ class BackupPlanTableModel(QAbstractTableModel):
             return "跳过 · 无需修改"
         if item.action == "error":
             return "无法处理"
+        if item.action == "defer":
+            return "待下次同步"
         verb = {
             "add": "新增",
             "mkdir": "新建文件夹",
@@ -653,6 +655,8 @@ class VaultBackupPage(FeaturePage):
             detail = plan.errors[0] if plan.errors else "存在无法安全处理的路径。"
             hint = "可取消勾选异常仓库，再备份其他仓库。" if plan.can_select_vaults else "本轮无法备份。"
             self.set_status(f"{hint} {detail}", "error")
+        elif not plan.has_changes and counts["defer"]:
+            self.set_status(f"{counts['defer']:,} 个活动配置待备份，可在保存完成后重新预览。", "warning")
         elif not plan.has_changes:
             self.set_status(
                 f"本轮扫描中两端非视频内容一致，已排除 {counts['exclude']:,} 个视频"
@@ -661,6 +665,8 @@ class VaultBackupPage(FeaturePage):
             )
         else:
             hint = "同步时需确认清空非视频内容。" if would_empty_target(plan) else f"点击“同步到{target_name}”即可执行。"
+            if counts["defer"]:
+                hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
             self.set_status(f"已排除 {counts['exclude']:,} 个视频。{hint}", "success")
         self.message_logged.emit(
             f"无视频备份分析完成：新增 {counts['add']} 文件 / {counts['mkdir']} 文件夹，"
@@ -668,6 +674,9 @@ class VaultBackupPage(FeaturePage):
             f"删除 {counts['delete']} 文件 / {counts['rmdir']} 文件夹，"
             f"排除视频 {counts['exclude']}，跳过 {counts['skip']}。"
         )
+        if counts["defer"]:
+            for path in plan.pending_settings:
+                self.message_logged.emit(f"待同步配置：{path}")
 
     def _update_summary(self, counts, size):
         self.summary_values["add"].setText(f"{counts['add'] + counts['mkdir']:,}")
@@ -705,6 +714,9 @@ class VaultBackupPage(FeaturePage):
                 "success",
             )
             self.progress_bar.setValue(1000)
+        elif result.status == "pending":
+            self.set_status(f"{summary}。{result.pending_summary()}", "warning")
+            self.status_label.setToolTip(self.status_label.text() + "\n" + "\n".join(result.pending_details()))
         elif result.status == "cancelled":
             self.set_status(
                 f"备份已取消；已完成部分保留，视频未处理。请重新分析。{summary}",
@@ -717,6 +729,8 @@ class VaultBackupPage(FeaturePage):
             else:
                 self.set_status(f"备份未完整完成：{summary}。首个问题：{detail}", "error")
         self.message_logged.emit(self.status_label.text())
+        for detail in result.pending_details():
+            self.message_logged.emit(f"待同步配置：{detail}")
         self.preview_title.setText(
             f"本轮执行前记录 · {datetime.now():%H:%M:%S} · 视频未处理"
         )
