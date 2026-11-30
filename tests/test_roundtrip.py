@@ -226,10 +226,10 @@ def test_switching_directions_reuses_only_verified_equivalence(workstations, mon
     try:
         forward_record = store.records(outward.pair_id)["电影.mp4"]
         assert store.records(returning.pair_id) == {}
-        assert forward_record[:2] == (
-            returning.context["target_entries"]["电影.mp4"],
-            returning.context["source_entries"]["电影.mp4"],
-        )
+        for recorded, side in zip(forward_record[:2], ("target", "source")):
+            proof = returning.context[side + "_proofs"][os.path.normcase("电影.mp4")]
+            assert recorded == proof.baseline(returning.context[side + "_entries"]["电影.mp4"])
+            assert proof.version is not None and proof.digest == forward_record[2]
     finally:
         store.close()
 
@@ -288,7 +288,11 @@ def test_unrelated_path_or_replacement_volume_never_reuses_opposite_baseline(wor
         portable = replacement
     else:
         real_volume = paths_module.volume_identity
-        monkeypatch.setattr(paths_module, "volume_identity", lambda p: real_volume(p) + ":replacement")
+        # Simulate another volume of the same filesystem, with the same version capabilities.
+        def replacement_volume(path):
+            name, filesystem = real_volume(path).rsplit(":", 1)
+            return f"{name}-replacement:{filesystem}"
+        monkeypatch.setattr(paths_module, "volume_identity", replacement_volume)
     hashed = []
     real_hash = engine_module._hash_file
 

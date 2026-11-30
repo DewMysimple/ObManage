@@ -735,7 +735,9 @@ class MirrorOnce:
         result = self.report.measure("execute", lambda: self.engine.execute(preview.plan,
             allow_empty=False, cancel=self.cancel, progress=self.report.progress))
         self.report.private_log.extend(result.errors)
-        self.report.data["result"].update({k: v for k, v in asdict(result).items() if k not in ("errors", "duration_seconds")})
+        for key in ("copied_files", "copied_bytes", "deleted_files", "deleted_dirs", "skipped_files",
+                    "renamed_items", "status", "preflight_failed", "pending_deletions"):
+            self.report.data["result"][key] = getattr(result, key)
         self.report.data["result"]["engine_duration_ms"] = round(result.duration_seconds * 1000, 3)
         self.report.data["result"]["engine_status"] = result.status.upper()
         self.report.data["result"]["errors"] = [dict(category="EngineReportedError", stage="execute") for _ in result.errors]

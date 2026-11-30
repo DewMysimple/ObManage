@@ -44,7 +44,9 @@ def test_direct_confirmation_has_one_inventory_per_side_and_rejects_later_change
     monkeypatch.setattr(engine_module, "_scan", scan)
     result = run_sync(engine, replace(request, mode=mode), Event(), None, confirm=confirm)
     assert result.status == "failed" and result.preflight_failed
-    assert scans == [str(source), str(target)] * 2
+    # Initial plan, write preflight, then a read-only refresh of the changed situation.
+    assert scans == [str(source), str(target)] * 3
+    assert result.remaining_plan.counts["delete"] == 2 and not engine.prepared(result.remaining_plan)
     assert {p.name for p in target.iterdir()} == {"arrived.md", "old.md"}
 
 

@@ -66,6 +66,9 @@ def test_select_from_vault_overview_and_apply_only_checked(app, shell, key, dire
     button.click()
     pump_until(app, lambda: not window.busy)
     assert page.last_result.status == "success", page.last_result.errors
+    assert page.vault_preview.selection == {"one"} and page._reviewed_plan is None
+    assert {x.relative_path for x in page.plan.items if x.action == "delete"} >= {"two/old.md"}
+    assert all(x.action == "skip" for x in page.plan.items if x.relative_path.startswith("one/"))
     assert (dst / "one/note.md").read_bytes() == b"selected"
     assert not (dst / "one/old.md").exists()
     assert not (dst / "two/note.md").exists() and (dst / "two/old.md").read_bytes() == b"target"
@@ -111,3 +114,56 @@ def test_live_enrollment_keeps_reviewed_selection(app, shell, key):
     pump_until(app, lambda: not window.busy)
     assert panel.enabled and (target / "one/note").read_bytes() == b"initial"
     assert not (target / "two").exists()
+    assert page._reviewed_plan is None and page.plan.context == {}
+    assert page.vault_preview.selection == {"", "one"}
+    assert {item.relative_path for item in page.plan.items if item.action == "add"} == {"two/note"}
+    assert "实时同步后剩余" in page.preview_title.text()
+
+
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+def test_live_receipt_replaces_preview_and_background_save_expires_old_counts(app, shell, key):
+    window, local, mirror, backup = shell
+    window._show_page(key)
+    page = window if key == "mirror" else window.pages[key]
+    target = mirror if key == "mirror" else backup
+    page.set_direction("to_portable")
+    (target / "obsolete.md").write_text("old")
+    page.deep_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["delete"] == 1
+    panel = window.live_panels[key]
+    panel.toggle.click()
+    wait_for_confirmation(app, window).approve.click()
+    pump_until(app, lambda: not window.busy)
+    assert panel.enabled and page.plan.counts["skip"] == 1 and not page.plan.has_changes
+    assert page._reviewed_plan is None and page.plan.context == {}
+    assert any("obsolete.md" in entry.message and "已从目标" in entry.message for entry in window._log_entries)
+    (local / "note.md").write_text("saved later")
+    panel.check_now()
+    window._timer_tick()
+    pump_until(app, lambda: not window.busy)
+    assert (target / "note.md").read_text() == "saved later"
+    assert page.plan is None and "尚未核实" in page.preview_title.text()
+
+
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+def test_unreadable_inventory_does_not_present_partial_counts_as_totals(app, shell, key, monkeypatch):
+    import obmanage.engine as engine
+    window, local, _, _ = shell
+    window._show_page(key)
+    page = window if key == "mirror" else window.pages[key]
+    page.set_direction("to_portable")
+    (local / "z.md").write_text("unreadable")
+    original = engine._hash_file
+    def fail_one(path, *args, **kwargs):
+        if str(path).endswith("z.md"):
+            raise OSError("read failed")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(engine, "_hash_file", fail_one)
+    page.deep_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan is not None and not page.plan.can_select_vaults and page._reviewed_plan is None
+    assert page.plan.counts["add"] == 1 and page.plan.counts["error"] == 1
+    assert page.filter_tabs.tabText(0) == "待执行" and "未完成" in page.preview_title.text()
+    counters = page.stat_values if key == "mirror" else page.summary_values
+    assert all(widget.text() == "—" for widget in counters.values())

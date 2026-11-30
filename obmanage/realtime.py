@@ -13,11 +13,12 @@ from .engine import (SYNC_MODE_MIRROR, SYNC_MODE_NO_VIDEO, SyncEngine, _cancelle
                      _RESERVED_DIRECTORY_PREFIXES, _scan, _WINDOWS_DELETE_READONLY_ERRORS)
 from .file_types import is_video_filename
 from .management.recovery import require_recovery_clear
-from .models import PlanItem, SyncCancelled, SyncError, SyncPlan, SyncResult
+from .models import PlanItem, Progress, SyncCancelled, SyncError, SyncPlan, SyncResult
 from .paths import (canonical, checked_child_snapshot, identity, native, overlapping_roots,
                     revalidate_roots, snapshot, validate_root_pair, validate_roots, validate_state_separation)
 from .realtime_store import Agreed, LiveCopyRecords, RealtimeStore, path_key
 from .realtime_watch import require_closed_writer
+from .sync_workflow import preview_copy
 from .vault_scope import VaultLayout, VaultScope
 
 
@@ -82,7 +83,7 @@ def _require_disjoint(source, target, automatic):
             raise SyncError("自动同步的读写范围重叠，请暂停其中一项。")
 
 
-def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, *, automatic=()):
+def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, *, automatic=(), receipt=None):
     """Confirm the initial differences, then seed a private checkpoint from verified bytes."""
     validate_state_separation(state_dir, (source, target))
     _require_disjoint(source, target, automatic)
@@ -107,6 +108,11 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
     if plan.has_changes or plan.context["target_root"] is None:
         # This is the user's explicit, itemized first synchronization, including an empty source.
         result = engine.execute(plan, allow_empty=plan.source_empty, cancel=cancel, progress=progress)
+        if receipt is not None and result.remaining_plan is not None:
+            receipt(result.remaining_plan)
+        if progress is not None:
+            for entry in result.deletion_log(plan.target):
+                progress(Progress("deletion-log", entry))
         if result.status == "cancelled":
             raise SyncCancelled("\n".join(result.errors))
         if result.status == "pending":
@@ -117,6 +123,8 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
     else:
         engine.validate_plan(plan, cancel=cancel, progress=progress)
         expected_root = plan.context["target_root"]
+        if receipt is not None and plan.selected_vaults is None:
+            receipt(preview_copy(plan))
     roots = validate_roots(source, target)
     roots["configured_paths"] = [canonical(source), canonical(target)]
     roots["portable_locator"] = _portable_locator(roots)
@@ -679,6 +687,7 @@ def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
             else:
                 os.rmdir(native(path))
                 out.copies.deleted_dirs += 1
+            out.copies.deleted_paths.append(n + ("/" if item.action == "rmdir" else ""))
             with store.db:
                 store.forget(token, k)
                 if n not in moved:

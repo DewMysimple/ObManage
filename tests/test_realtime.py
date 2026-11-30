@@ -161,7 +161,7 @@ def test_changed_active_setting_cannot_seed_a_partial_binding(pair):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file snapshots can survive an in-place same-size edit")
-def test_explicit_content_check_preserves_target_edit_hidden_from_initial_quick_check(pair):
+def test_initial_quick_check_shows_restored_time_edit_before_authorizing_realtime(pair):
     target = pair.dst / "保留.md"
     target.write_bytes(b"keep")
     engine = live.SyncEngine(pair.state)
@@ -170,10 +170,18 @@ def test_explicit_content_check_preserves_target_edit_hidden_from_initial_quick_
     target.write_bytes(b"edit")
     os.utime(target, ns=(target.stat().st_atime_ns, before["mtime_ns"]))
     assert snapshot(target) == before
-    pair.enable()
+    seen = []
+    with pytest.raises(SyncCancelled):
+        pair.enable(lambda plan: seen.append(plan.counts["update"]) or False)
+    assert seen == [1]
     assert (pair.src / target.name).read_bytes() == b"keep"
-    assert target.name in pair.run().issues
     assert target.read_bytes() == b"edit"
+    pair.enable()
+    assert target.read_bytes() == b"keep"
+    # An independent edit after the binding remains a conflict during a full audit.
+    target.write_bytes(b"edit")
+    os.utime(target, ns=(target.stat().st_atime_ns, before["mtime_ns"]))
+    assert target.name in pair.run().issues and target.read_bytes() == b"edit"
 
 
 def test_single_save_skips_unrelated_files_and_directories(pair, monkeypatch):

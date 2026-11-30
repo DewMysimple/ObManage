@@ -227,3 +227,47 @@ class SourceRecheck:
 
     def close(self):
         self.cache.close()
+
+
+class FileContentLeases:
+    """Keep just-read digests valid until a writer breaks the corresponding file lease."""
+
+    @classmethod
+    def for_volume(cls, root, volume, names=None):
+        if (os.name != "nt" or not volume.lower().startswith("\\\\?\\volume{")
+                or root.startswith("\\\\") or names is not None and not names):
+            return None
+        try:
+            return cls(_WindowsReadCache(), names)
+        except OSError:
+            return None
+
+    @classmethod
+    def for_target(cls, plan):
+        volume = plan.context["target_volume"]
+        if not volume.lower().endswith(":exfat"):
+            return None
+        names = {plan.context["target_names"][os.path.normcase(item.relative_path)]
+                 for item in plan.items if item.action == "skip"}
+        return cls.for_volume(plan.target, volume, names)
+
+    def __init__(self, cache, names):
+        self.cache, self.names = cache, names
+        self.leases = {}
+
+    def watch_directory(self, relative, path):
+        return True  # The target namespace is always walked in full at each barrier.
+
+    def watch_file(self, relative, path):
+        if self.names is None or relative in self.names:
+            self.leases[relative] = self.cache.watch(path)
+
+    def intact(self, relative):
+        lease = self.leases.get(relative)
+        return not self.cache.disabled and lease is not None and lease.intact
+
+    def seal(self):
+        self.cache.seal()
+
+    def close(self):
+        self.cache.close()

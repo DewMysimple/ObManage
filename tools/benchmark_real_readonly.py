@@ -66,6 +66,10 @@ def _shape(result, mode):
                 plan.pop("created_at")
                 plan.pop("analysis_summary", None)  # Wall times and cache hits vary between identical plans.
                 context = plan["context"]
+                # Older releases have no byte proofs for individual writes. Compare the
+                # same actions, roots and full manifests across both implementations.
+                for endpoint in ("source_proofs", "target_proofs", "byte_check_endpoints"):
+                    context.pop(endpoint, None)
                 # Older revisions expose the same grouping inputs in their paired inventories.
                 if "vaults" not in plan:
                     src = context.get("source_entries", {})

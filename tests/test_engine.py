@@ -61,9 +61,9 @@ def pretend_separate_volumes(monkeypatch, source: Path, target: Path) -> None:
     def separate_test_volumes(path):
         value = paths_module.canonical(path)
         if os.path.commonpath((value, str(source))) == str(source):
-            return "test-source-volume"
+            return r"\\?\volume{test-source}\:0:NTFS"
         if os.path.commonpath((value, str(target))) == str(target):
-            return "test-target-volume"
+            return r"\\?\volume{test-target}\:0:NTFS"
         return real_volume_identity(path)
 
     monkeypatch.setattr(paths_module, "volume_identity", separate_test_volumes)
@@ -1504,17 +1504,17 @@ def test_reissued_identity_does_not_accept_wrong_committed_content(mirror, monke
     put(target, "obsolete.md", b"must survive a failed committed-file check")
     plan = analyze(engine, source, target)
     simulate_reissued_staging_identity(monkeypatch)
-    real_replace = engine_module.os.replace
+    publish = engine_module._publish_new_file
 
     def replace_then_corrupt(staged, destination):
-        real_replace(staged, destination)
+        publish(staged, destination)
         Path(paths_module.canonical(destination)).write_bytes(b"X" * len(payload))
         source_stat = source_file.stat()
         engine_module.os.utime(
             destination, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns)
         )
 
-    monkeypatch.setattr(engine_module.os, "replace", replace_then_corrupt)
+    monkeypatch.setattr(engine_module, "_publish_new_file", replace_then_corrupt)
 
     result = engine.execute(plan)
 

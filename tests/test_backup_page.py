@@ -233,12 +233,15 @@ def test_reviewed_backup_applies_visible_changes_without_dialog(application, tmp
         page.deep_button.click()
         wait_until(application, lambda: not window.busy)
         assert page.plan.counts["exclude"] == 1
-        assert any("需按内容核对 0 个路径" in e.message and "结束复核" in e.message
+        assert any("需按内容核对 2 个路径" in e.message and "结束复核" in e.message
                    for e in window._log_entries)
         assert (dst / "old.md").exists()
         page.execute_button.click()
         wait_until(application, lambda: not window.busy)
         assert page.last_result.status == "success"
+        assert page.filter_tabs.tabText(0) == "待执行 0" and page.plan.counts["exclude"] == 1
+        assert page.preview_title.text().startswith("同步后剩余非视频差异")
+        assert page.summary_values["delete"].text() == "0" and page._reviewed_plan is None
         assert (dst / "note.md").read_bytes() == b"new"
         assert not (dst / "old.md").exists()
         assert video.read_bytes() == b"video"
@@ -267,6 +270,8 @@ def test_open_vault_backup_reports_pending_setting_and_keeps_video(application, 
         page.execute_button.click()
         wait_until(application, lambda: not window.busy)
         assert page.last_result.status == "pending" and page._status_kind == "warning"
+        assert {x.relative_path for x in page.plan.items if x.action in {"delete", "update"}} == {name, "old.md"}
+        assert page.plan.counts["add"] == 0 and page.filter_tabs.tabText(0) == "待执行 2"
         assert name in page.status_label.toolTip() and "1 个待删除项目" in page.status_label.text()
         assert (local / "note.md").read_bytes() == b"new" and old.exists() and video.exists()
     finally:

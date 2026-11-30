@@ -67,8 +67,8 @@ class RealtimePanel(QFrame):
         self.check_button = QPushButton("立即核对并同步")
         self.check_button.setToolTip("核对两端全部受管内容，补齐本机已保存的变化。")
         self.toggle = QPushButton()
-        self.toggle.setToolTip("首次核对会复用两端快照均未变的文件校验记录。开启后自动同步本机已保存的变化。\n"
-                               "文件内容改变但快照完全相同时可能跳过，可点“立即核对并同步”重读已绑定的内容。")
+        self.toggle.setToolTip("首次核对会读取缺少可靠版本记录的文件。开启后自动同步本机已保存的变化。\n"
+                               "“立即核对并同步”会重读已绑定的内容，并处理本机已保存的变化。")
         row.addWidget(self.check_button)
         self.rebind = QPushButton("重新绑定")
         self.rebind.setToolTip("重新核对当前位置的卷、目录和完整差异，再确认开启。")
@@ -164,6 +164,9 @@ class RealtimePanel(QFrame):
         return self._task_active
 
     def task_progress(self, event):
+        if event.phase == "deletion-log":
+            self.host._log(event.message, feature=self.page_key, event=self._task_kind)
+            return
         self.set_status(f"同步中 · {event.message or event.relative_path}")
 
     def task_confirmation(self, prompt):
@@ -244,8 +247,13 @@ class RealtimePanel(QFrame):
                 _, summary, details, approve = confirmation_text(req, plan)
                 return ask(TaskConfirmation("开启实时同步", summary, details, approve,
                                             payload=preview_copy(plan), initial_selection=initial))
-            return enable_realtime(host.state_dir, source, target, self.mode, cancel, progress, confirm,
-                                   automatic=automatic)
+            remaining = None
+            def remember(view):
+                nonlocal remaining
+                remaining = view
+            token = enable_realtime(host.state_dir, source, target, self.mode, cancel, progress, confirm,
+                                    automatic=automatic, receipt=remember)
+            return token, remaining
 
         host._start_feature_task(self, ConfirmableOperation(enable))
         if host._feature_page is not self:
@@ -386,7 +394,7 @@ class RealtimePanel(QFrame):
         inflight, self.inflight = self.inflight, None
         if first:
             if status == "ok" and self.matches():
-                self.config["token"] = value
+                self.config["token"] = value[0]
                 self.enabled = True
                 self.pending.clear()
                 self.issues.clear()
@@ -446,6 +454,8 @@ class RealtimePanel(QFrame):
                     self.host._log(f"已复制 {counts.copied_files} 个文件，创建 {value.created_dirs} 个目录，"
                                    f"改名 {counts.renamed_items} 项，删除 {counts.deleted_files} 个文件、"
                                    f"{counts.deleted_dirs} 个目录。", feature=self.page_key, event="实时同步")
+                    for entry in counts.deletion_log(self.active_target or self.config["target"]):
+                        self.host._log(entry, feature=self.page_key, event="实时同步")
                 self.status = ""
         self.persist()
         self.render()

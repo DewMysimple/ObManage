@@ -1,0 +1,116 @@
+"""Content versions for mirror baselines, independent of other persisted snapshots."""
+from __future__ import annotations
+
+import ctypes
+import os
+import struct
+from dataclasses import dataclass
+
+from .paths import native
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = (("created", ctypes.c_int64), ("accessed", ctypes.c_int64),
+                ("written", ctypes.c_int64), ("changed", ctypes.c_int64),
+                ("attributes", ctypes.c_uint32))
+
+
+if os.name == "nt":
+    import msvcrt
+    from ctypes import wintypes as w
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _open = _kernel.CreateFileW
+    _open.argtypes = w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE
+    _open.restype = w.HANDLE
+    _query = _kernel.GetFileInformationByHandleEx
+    _query.argtypes = w.HANDLE, ctypes.c_int, ctypes.POINTER(_FileBasicInfo), w.DWORD
+    _query.restype = w.BOOL
+    _close = _kernel.CloseHandle
+    _close.argtypes = (w.HANDLE,)
+    _control = _kernel.DeviceIoControl
+    _control.argtypes = (w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD,
+                         ctypes.POINTER(w.DWORD), w.LPVOID)
+    _control.restype = w.BOOL
+
+
+_USN_V2_PREFIX = struct.Struct("<IHHQQq")
+
+
+def _journal_id(handle):
+    # An NTFS journal may be recreated or restamped on the same volume. A USN
+    # from one generation cannot identify file content in a different generation.
+    info = ctypes.create_string_buffer(128)
+    size = w.DWORD()
+    if (_control(handle, 0x900F4, None, 0, info, len(info), ctypes.byref(size), None)
+            and size.value >= 56):  # USN_JOURNAL_DATA_V0 or later.
+        return struct.unpack_from("<Q", info)[0] or None
+    return None
+
+
+def _ntfs_version(handle, inode):
+    # With no input Windows returns USN_RECORD_V2. A volume without a readable
+    # journal has no trusted version; never create or modify a journal to get one.
+    record = ctypes.create_string_buffer(1024)
+    size = w.DWORD()
+    if (not _control(handle, 0x900EB, None, 0, record, len(record), ctypes.byref(size), None)
+            or size.value < _USN_V2_PREFIX.size):
+        return None
+    length, major, _, file_id, _, usn = _USN_V2_PREFIX.unpack_from(record)
+    if not 60 <= length <= size.value or major != 2 or file_id != inode or usn <= 0:
+        return None
+    journal = _journal_id(handle)
+    info = _FileBasicInfo()
+    if journal is not None and _query(handle, 0, ctypes.byref(info), ctypes.sizeof(info)) and info.changed > 0:
+        return f"{journal:x}:{info.changed}:{usn}"
+    return None
+
+
+def open_reviewed_file(path):
+    """Exclude concurrent writers during the observation; permit the mirror's atomic rename."""
+    path = native(path)
+    if os.name != "nt":
+        return open(path, "rb")
+    handle = _open(path, 0x80000000, 1 | 4, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.WinError(ctypes.get_last_error())
+        error.filename = path
+        raise error
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _close(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def file_version(path, state, volume):
+    """Obtain a change token for the exact file, requiring a closed writer on Windows."""
+    if not state["inode"]:
+        return None
+    if os.name != "nt":
+        return state["ctime_ns"]
+    if not volume.lower().startswith("\\\\?\\volume{") or not volume.lower().endswith(":ntfs"):
+        return None
+    try:
+        with open_reviewed_file(path) as stream:
+            observed = os.fstat(stream.fileno())
+            if ((observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns)
+                    != (state["device"], state["inode"], state["size"], state["mtime_ns"])):
+                return None
+            return _ntfs_version(msvcrt.get_osfhandle(stream.fileno()), observed.st_ino)
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True)
+class FileEvidence:
+    version: str | int | None
+    digest: str
+
+    def baseline(self, state):
+        return dict(state, content_version=self.version)

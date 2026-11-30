@@ -181,16 +181,19 @@ def test_denied_read_cache_grant_falls_back_to_live_scope(reviewed, monkeypatch,
         return watch(cache, path)
 
     monkeypatch.setattr(_WindowsReadCache, "watch", grant)
-    with keep.open("ab", buffering=0) as writer:
-        edited = False
-        def edit(event):
-            nonlocal edited
-            if event.phase == "copy" and not edited:
-                edited = True
-                writer.write(b"open writer")
-        metrics = ScanMetrics(detail_phases=frozenset(("barrier_source",)))
+    writer = None
+    def edit(event):
+        nonlocal writer
+        if event.phase == "copy" and writer is None:
+            writer = keep.open("ab", buffering=0)
+            writer.write(b"open writer")
+    metrics = ScanMetrics(detail_phases=frozenset(("barrier_source",)))
+    try:
         with metrics.activate():
             result = run_sync(engine, request, Event(), edit)
+    finally:
+        if writer is not None:
+            writer.close()
     assert result.status == "failed" and result.copied_files == 1 and not result.deleted_files
     assert (target / "old.md").is_file() and not pools[0].pending
     scope = metrics.report()["scopes"]["barrier_source"]

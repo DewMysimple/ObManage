@@ -9,7 +9,7 @@ from threading import Event
 from .engine import SYNC_MODE_NO_VIDEO, SyncEngine
 from .management.recovery import require_recovery_clear
 from .models import Progress, SyncCancelled, SyncError, SyncPlan, SyncResult
-from .paths import validate_root_pair, validate_roots
+from .paths import identity, revalidate_roots, validate_root_pair, validate_roots
 from .vault_scope import VaultScope
 
 
@@ -31,6 +31,7 @@ class SyncRequest:
     reviewed_plan: SyncPlan | None = field(default=None, repr=False, compare=False)
     selected_vaults: frozenset[str] | None = None
     scheduled_scope: VaultScope | None = None
+    display_selection: frozenset[str] | None = None
 
 
 def sync_input_error(source: str, target: str) -> str:
@@ -60,8 +61,36 @@ def _check_no_changes(engine, plan, cancel, progress):
     pending = engine.validate_plan(plan, cancel=cancel, progress=progress, report_pending=True)
     if pending:
         skipped = sum(i.action == "skip" and i.relative_path not in pending for i in plan.items)
-        return SyncResult("pending", skipped_files=skipped, pending_reasons=pending)
+        result = SyncResult("pending", skipped_files=skipped, pending_reasons=pending,
+                            selected_vaults=plan.selected_vaults)
+        return _refresh_remaining(engine, plan, result, cancel, progress)
     return plan
+
+
+def _refresh_remaining(engine, plan, result, cancel, progress):
+    if result.remaining_plan is not None or result.status == "cancelled" or cancel.is_set():
+        return result
+    # A partial selection, deferred settings or a failed write has no verified
+    # whole-tree receipt. Observe what is actually left, in the same worker.
+    try:
+        revalidate_roots(plan.context, target_root=result.target_root)
+        if progress:
+            progress(Progress("refresh", "正在核对同步后的剩余差异"))
+        current = engine.analyze(plan.source, plan.target, mode=plan.mode, for_review=True,
+                                 cancel=cancel, progress=progress)
+        revalidate_roots(plan.context, target_root=result.target_root)
+        if current.can_select_vaults and (
+                current.pair_id != plan.pair_id
+                or identity(current.context["source_root"]) != identity(plan.context["source_root"])
+                or identity(current.context["target_root"]) != identity(result.target_root or plan.context["target_root"])):
+            raise SyncError("同步后仓库身份发生变化，请重新预览。")
+        if current.can_select_vaults:
+            result.remaining_plan = preview_copy(current)
+        else:
+            result.preview_error = "；".join(current.errors)
+    except (OSError, SyncError, SyncCancelled) as exc:
+        result.preview_error = str(exc) or "已取消剩余差异复核。"
+    return result
 
 
 def run_sync(
@@ -73,6 +102,10 @@ def run_sync(
     confirm: Callable[[SyncPlan], bool | frozenset[str]] | None = None,
     executing: Callable[[SyncPlan], None] | None = None,
 ) -> SyncPlan | SyncResult:
+    if request.display_selection is not None and request.intent is not SyncIntent.PREVIEW:
+        raise SyncError("同步后的显示刷新只允许读取仓库。")
+    if request.deep and request.intent is not SyncIntent.PREVIEW:
+        raise SyncError("完整内容校验只用于只读预览。")
     plan = request.reviewed_plan
     if request.scheduled_scope is not None and request.intent is not SyncIntent.SCHEDULED:
         raise SyncError("定时仓库绑定只适用于定时镜像。")
@@ -111,7 +144,7 @@ def run_sync(
         raise SyncCancelled()
     can_choose = (request.intent is SyncIntent.MANUAL and request.reviewed_plan is None and plan.can_select_vaults)
     if request.intent is SyncIntent.PREVIEW or not (plan.can_execute or can_choose) or not plan.has_changes:
-        return plan
+        return preview_copy(plan) if request.display_selection is not None else plan
     allow_empty = would_empty_target(plan)
     if request.intent is SyncIntent.SCHEDULED and allow_empty:
         return plan
@@ -131,7 +164,8 @@ def run_sync(
     require_recovery_clear(engine.state_dir)
     if executing is not None:
         executing(plan)
-    return engine.execute(plan, allow_empty=allow_empty, cancel=cancel, progress=progress)
+    result = engine.execute(plan, allow_empty=allow_empty, cancel=cancel, progress=progress)
+    return _refresh_remaining(engine, plan, result, cancel, progress)
 
 
 def confirmation_text(request: SyncRequest, plan: SyncPlan, *, counts=None,

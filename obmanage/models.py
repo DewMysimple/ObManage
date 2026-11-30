@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -122,6 +123,15 @@ class SyncResult:
     target_root: dict | None = field(default=None, repr=False)
     pending_reasons: dict[str, str] = field(default_factory=dict)
     pending_deletions: int = 0
+    remaining_plan: SyncPlan | None = field(default=None, repr=False)
+    preview_error: str = ""
+    selected_vaults: frozenset[str] | None = None
+    deleted_paths: list[str] = field(default_factory=list, repr=False)
+
+    def deletion_log(self, target):
+        for index in range(0, len(self.deleted_paths), 24):
+            names = self.deleted_paths[index:index + 24]
+            yield f"已从目标 {target} 删除 " + "、".join(json.dumps(n, ensure_ascii=False) for n in names)
 
     @property
     def pending_settings(self) -> list[str]:

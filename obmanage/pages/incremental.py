@@ -56,7 +56,7 @@ class IncrementalPage(FeaturePage):
         actions.addWidget(hint, 1)
         inputs.addLayout(actions)
         self.deep_checkbox = QCheckBox("完整内容校验（重新读取全部文件，较慢）")
-        self.deep_checkbox.setToolTip("默认快速扫描复用已校验且两端快照未变的记录；首次或变化文件仍做 SHA-256。\n"
+        self.deep_checkbox.setToolTip("快速扫描会重读缺少可靠文件版本的端点，其他端点可复用已核实的 SHA-256。\n"
                                      "若怀疑静默损坏或修改后元数据未变，请勾选完整内容校验。")
         inputs.addWidget(self.deep_checkbox)
 

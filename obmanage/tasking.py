@@ -131,7 +131,8 @@ class FeatureWorker(QThread):
     def _progress(self, event: Progress) -> None:
         now = time.monotonic()
         immediate = event.phase in {
-            "done", "error", "closing-sessions", "final-analysis", "recovering-deployment", "restoring-sessions"
+            "done", "error", "closing-sessions", "final-analysis", "recovering-deployment", "restoring-sessions",
+            "deletion-log",
         }
         # Phase changes can occur several times per tiny copied file
         # (copy/verify/copied).  Treat the event stream as one visual timeline

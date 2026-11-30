@@ -80,7 +80,7 @@ def test_manual_preview_then_sync_and_repeat(application, window, monkeypatch, d
     assert widget.plan.can_execute
     assert widget.plan.counts["delete"] == 1
     assert widget.plan.counts["skip"] == 1
-    assert any("复用校验记录 0 个文件，需按内容核对 1 个路径" in e.message for e in widget._log_entries)
+    assert any("复用校验记录 0 个文件，需按内容核对 4 个路径" in e.message for e in widget._log_entries)
     assert widget.sync_button.isEnabled()
     if deep_after_preview:
         widget.deep_button.click()
@@ -108,6 +108,11 @@ def test_manual_preview_then_sync_and_repeat(application, window, monkeypatch, d
     assert widget.last_result.status == "success"
     assert widget.last_result.copied_files == 2
     assert not (target / "源端已经删除.md").exists()
+    assert widget.preview_title.text().startswith("同步后剩余差异")
+    assert widget.filter_tabs.tabText(0) == "待执行 0"
+    assert widget.stat_values["delete"].text() == "0" and widget.plan.counts["skip"] == 3
+    assert not widget.table_model.items and widget._reviewed_plan is None
+    assert any("已从目标" in e.message and "源端已经删除.md" in e.message for e in widget._log_entries)
     assert widget.sync_button.isEnabled()
     widget.analyze()
     pump_until(application, lambda: not widget.busy)
@@ -138,6 +143,8 @@ def test_interrupted_copy_logs_cancelled_with_verified_skips(application, window
     widget.sync_button.click()
     pump_until(application, lambda: not widget.busy)
     assert widget.last_result.status == "cancelled" and widget.last_result.copied_files == 1
+    assert widget.plan is None and "尚未核实" in widget.preview_title.text()
+    assert widget.stat_values["delete"].text() == "—" and not widget.table_model.items
     entries = [e for e in widget._log_entries if e.task == widget._log_entries[-1].task]
     assert any(e.level == "cancelled" and "跳过 1 个文件" in e.message for e in entries)
     assert all(e.level != "error" for e in entries)

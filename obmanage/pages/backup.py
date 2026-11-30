@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ntpath
 import os
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -219,7 +218,7 @@ class BackupPlanTableView(QTableView):
     def viewportEvent(self, event: Any) -> bool:
         result = super().viewportEvent(event)
         if event.type() == QEvent.Type.Resize:
-            QTimer.singleShot(0, self.fit_columns)
+            QTimer.singleShot(0, self, self.fit_columns)
         return result
 
     def resizeEvent(self, event: Any) -> None:
@@ -415,7 +414,7 @@ class VaultBackupPage(FeaturePage):
         self.cancel_button.hide()
         actions.addWidget(self.cancel_button)
         self.deep_button = QPushButton("完整校验非视频内容")
-        self.deep_button.setToolTip("绕过快速记录，重新读取并比较两端全部非视频文件。")
+        self.deep_button.setToolTip("只读。重新读取两端每个非视频文件并计算 SHA-256。点击同步才会修改目标。")
         actions.addWidget(self.deep_button)
         self.analyze_button = QPushButton("预览变更")
         actions.addWidget(self.analyze_button)
@@ -560,7 +559,7 @@ class VaultBackupPage(FeaturePage):
         if self.plan is not None and not self.vault_preview.model.rowCount():
             self.empty_title.setText("此分类没有项目")
             self.empty_detail.setText("可切换上方分类查看完整预览和已排除的视频。")
-        QTimer.singleShot(0, self.table.fit_columns)
+        QTimer.singleShot(0, self.table, self.table.fit_columns)
 
     def _start_analyze(self, deep: bool) -> None:
         self._start_backup(SyncIntent.PREVIEW, deep)
@@ -568,7 +567,7 @@ class VaultBackupPage(FeaturePage):
     def _start_execute(self) -> None:
         self._start_backup(SyncIntent.MANUAL)
 
-    def _start_backup(self, intent: SyncIntent, deep: bool = False) -> None:
+    def _start_backup(self, intent: SyncIntent, deep: bool = False, *, display_selection=None) -> None:
         if self._task_active or self._global_busy:
             return
         if intent is SyncIntent.MANUAL and self._external_recovery_pending:
@@ -592,7 +591,8 @@ class VaultBackupPage(FeaturePage):
         self._refresh_direction_text()
         engine = self._engine
         source_name, target_name = self._endpoint_names()
-        request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_NO_VIDEO, intent, deep, reviewed, selected)
+        request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_NO_VIDEO, intent, deep, reviewed,
+                              selected, display_selection=display_selection)
 
         def operation(cancel, progress, confirm=None):
             def approve(plan):
@@ -624,22 +624,26 @@ class VaultBackupPage(FeaturePage):
         self.set_status("等待确认本轮方向和非视频差异。", "busy")
         return True
 
-    def _accept_plan(self, plan: SyncPlan) -> None:
+    def _display_plan(self, plan: SyncPlan, *, initial=None) -> bool:
         if plan.mode != SYNC_MODE_NO_VIDEO:
             self._invalidate_plan("后台返回了错误的同步模式，请重新分析。")
             self.set_status("后台返回了错误的同步模式，已拒绝预览。", "error")
-            return
+            return False
         self.plan = plan
         if not self._plan_matches_paths():
             self._invalidate_plan("分析期间路径或方向发生变化，请重新分析。")
             self.set_status("分析期间路径或方向发生变化，请重新分析。", "warning")
-            return
+            return False
         source_name, target_name = self._endpoint_names()
         self.model.set_context(plan.source, plan.target, source_name, target_name)
-        self.vault_preview.set_groups(sync_groups(plan))
+        self.vault_preview.set_groups(sync_groups(plan), initial=initial)
         self._update_summary(plan.counts, plan.bytes_to_copy)
         counts = plan.counts
+        complete = plan.can_select_vaults
         for index, (name, actions) in enumerate(BACKUP_FILTERS):
+            if not complete:
+                self.filter_tabs.setTabText(index, name)
+                continue
             total = (
                 len(plan.items)
                 if actions is None
@@ -648,6 +652,13 @@ class VaultBackupPage(FeaturePage):
             self.filter_tabs.setTabText(index, f"{name} {total:,}")
         self.filter_tabs.setCurrentIndex(0)
         self._filter_changed(0)
+        return True
+
+    def _accept_plan(self, plan: SyncPlan, *, initial=None) -> None:
+        if not self._display_plan(plan, initial=initial):
+            return
+        _, target_name = self._endpoint_names()
+        counts = plan.counts
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(1000)
         excluded_bytes = max(plan.excluded_source_bytes, plan.excluded_target_bytes)
@@ -663,6 +674,8 @@ class VaultBackupPage(FeaturePage):
                 f"（约 {format_bytes(excluded_bytes)}）。",
                 "success",
             )
+        elif initial is not None:
+            self.set_status("实时同步后仍有非视频差异，可查看明细。", "warning")
         else:
             hint = "同步时需确认清空非视频内容。" if would_empty_target(plan) else f"点击“同步到{target_name}”即可执行。"
             if counts["defer"]:
@@ -680,6 +693,11 @@ class VaultBackupPage(FeaturePage):
                 self.message_logged.emit(f"待同步配置：{path}")
 
     def _update_summary(self, counts, size):
+        if self.plan is not None and not self.plan.can_select_vaults:
+            self.preview_title.setText("非视频差异预览未完成")
+            for value in self.summary_values.values():
+                value.setText("—")
+            return
         self.summary_values["add"].setText(f"{counts['add'] + counts['mkdir']:,}")
         self.summary_values["update"].setText(f"{counts['update'] + counts['rename']:,}")
         self.summary_values["delete"].setText(f"{counts['delete'] + counts['rmdir']:,}")
@@ -701,8 +719,19 @@ class VaultBackupPage(FeaturePage):
 
     def _accept_result(self, result: SyncResult) -> None:
         self.last_result = result
-        self.plan = None
+        self._reviewed_plan = None
         target_name = self._sync_request.target_name
+        remaining = result.remaining_plan
+        if remaining is not None and self._display_plan(remaining, initial=result.selected_vaults):
+            self.preview_title.setText(f"同步后剩余非视频差异 · {target_name}")
+            if remaining.can_execute and not remaining.has_changes and not remaining.pending_settings:
+                self.empty_title.setText("没有待同步的非视频变更")
+                self.empty_detail.setText("本轮结束时已核对两端。可在“排除视频”中查看保留项。")
+        else:
+            self._invalidate_plan("剩余差异尚未核实。")
+            self.preview_title.setText("剩余非视频差异尚未核实")
+            self.empty_title.setText("需要重新预览变更")
+            self.empty_detail.setText(result.preview_error or "本轮结束前未取得完整清单。")
         summary = (
             f"复制 {result.copied_files:,} 个文件（{format_bytes(result.copied_bytes)}），"
             f"删除 {result.deleted_files:,} 个文件、{result.deleted_dirs:,} 个文件夹"
@@ -732,9 +761,10 @@ class VaultBackupPage(FeaturePage):
         self.message_logged.emit(self.status_label.text())
         for detail in result.pending_details():
             self.message_logged.emit(f"待同步配置：{detail}")
-        self.preview_title.setText(
-            f"本轮执行前记录 · {datetime.now():%H:%M:%S} · 视频未处理"
-        )
+        for entry in result.deletion_log(self._sync_request.target):
+            self.message_logged.emit(entry)
+        if result.preview_error:
+            self.message_logged.emit(f"剩余差异复核未完成：{result.preview_error}")
 
     def task_finished(self, status: str, payload: Any) -> None:
         kind = self._task_kind
@@ -745,7 +775,12 @@ class VaultBackupPage(FeaturePage):
                     if (self._sync_request.intent is SyncIntent.PREVIEW
                             and self._engine.prepared(payload) and payload.can_select_vaults):
                         self._reviewed_plan = payload
-                    self._accept_plan(preview_copy(payload))
+                    selection = self._sync_request.display_selection
+                    self._accept_plan(payload if selection is not None else preview_copy(payload), initial=selection)
+                    if selection is not None and self.plan is not None:
+                        self.preview_title.setText(f"实时同步后剩余非视频差异 · {self._sync_request.target_name}")
+                    if kind == "sync" and self.plan and self.plan.can_execute and not self.plan.has_changes:
+                        self.preview_title.setText(f"同步后剩余非视频差异 · {self._sync_request.target_name}")
             elif kind == "sync":
                 self._accept_result(payload)
         elif kind.startswith("analyze"):
@@ -753,7 +788,7 @@ class VaultBackupPage(FeaturePage):
                 "分析已取消，请重新开始。" if status == "cancelled" else str(payload)
             )
         elif kind == "sync":
-            self.plan = None
+            self._invalidate_plan("剩余非视频差异尚未核实。")
             self.set_status(
                 "本轮已取消，尚未执行写入。"
                 if status == "cancelled"

@@ -302,7 +302,7 @@ class ResponsivePlanTableView(QTableView):
         if event.type() == QEvent.Type.Resize:
             # A filter can add/remove the vertical scrollbar without resizing
             # the table itself. Fit to the viewport after Qt updates its layout.
-            QTimer.singleShot(0, self.fit_columns)
+            QTimer.singleShot(0, self, self.fit_columns)
         return result
 
     def resizeEvent(self, event: Any) -> None:
@@ -909,7 +909,7 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.cancel_button)
         self.deep_button = QPushButton("完整内容校验")
         self.deep_button.setObjectName("deep_button")
-        self.deep_button.setToolTip("重新读取并比较全部文件内容；两端位于不同磁盘时会并行校验。")
+        self.deep_button.setToolTip("只读。重新读取两端每个受管文件并计算 SHA-256。点击同步才会修改目标。")
         actions.addWidget(self.deep_button)
         self.analyze_button = QPushButton("预览变更")
         self.analyze_button.setObjectName("analyze_button")
@@ -1139,6 +1139,7 @@ class MainWindow(QMainWindow):
             # A failed or cancelled writer can still have changed the filesystem.
             self._catalog_display.invalidate()
         worker = FeatureWorker(operation, cancellable=page.task_cancellable())
+        worker.setParent(self)
         worker.confirmation_requested.connect(self._show_worker_confirmation)
         worker.progress.connect(page.task_progress)
         worker.progress.connect(self._on_feature_stage_changed)
@@ -1283,6 +1284,7 @@ class MainWindow(QMainWindow):
         outcome = self._feature_outcome or ("error", "后台任务结束，但未返回结果。")
         log_context = self._log_context
         kind = getattr(page, "_task_kind", "")
+        previous_issues = dict(page.issues) if isinstance(page, RealtimePanel) else {}
         transactions = self.pages["transactions"]
         self._feature_worker = None
         self._feature_page = None
@@ -1311,6 +1313,49 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
         if self._exit_requested:
             self._finish_exit()
+        elif isinstance(page, RealtimePanel):
+            self._refresh_live_preview(page, kind, outcome, previous_issues)
+
+    def _refresh_live_preview(self, panel, kind, outcome, previous_issues):
+        mirror = panel.page_key == "mirror"
+        owner = self if mirror else self.pages[panel.page_key]
+        if owner.plan is None:
+            return
+        status, payload = outcome
+        first = kind == "开启实时同步"
+        if status == "ok" and not first and not payload.changed and panel.issues == previous_issues:
+            return
+        selection = frozenset(owner.vault_preview.selection)
+        reviewed = owner._reviewed_plan is not None
+        owner._reviewed_plan = None
+        view = payload[1] if status == "ok" and first else None
+        label = "实时同步后剩余差异" if mirror else "实时同步后剩余非视频差异"
+        same_target = (panel.connected and panel.matches() and panel.active_target is not None
+                       and os.path.normcase(panel.active_target) == os.path.normcase(panel.config["target"]))
+        if view is not None and same_target and owner._display_plan(view, initial=selection):
+            owner.preview_title.setText(label)
+            if mirror:
+                self._set_status("实时同步已完成，已更新本轮差异。", "success")
+            else:
+                owner.set_status("实时同步已完成，已更新本轮非视频差异。", "success")
+            self._refresh_actions()
+            return
+        # Refresh a visible user-reviewed table once. Background saves only own
+        # their notified paths and must not trigger another whole-drive read on every edit.
+        if (status == "ok" and reviewed and same_target and self.isVisible()
+                and self._current_page_key == panel.page_key):
+            start = self._start_mirror if mirror else owner._start_backup
+            start(SyncIntent.PREVIEW, display_selection=selection)
+            return
+        hint = "本轮实时任务结束，可重新预览整个仓库的剩余差异。"
+        if mirror:
+            self._invalidate_plan()
+            self._set_status(hint)
+        else:
+            owner._invalidate_plan(hint)
+        owner.preview_title.setText(label + "尚未核实")
+        owner.empty_title.setText("需要重新预览变更")
+        owner.empty_detail.setText(hint)
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -1728,7 +1773,7 @@ class MainWindow(QMainWindow):
                                  else "请勾选有变更且可执行的仓库。")
         self._refresh_actions()
 
-    def _start_mirror(self, intent: SyncIntent, deep: bool = False) -> None:
+    def _start_mirror(self, intent: SyncIntent, deep: bool = False, *, display_selection=None) -> None:
         if self.busy or self._exit_requested:
             return
         if self._reject_unsafe_state_location():
@@ -1774,12 +1819,16 @@ class MainWindow(QMainWindow):
                 else "首次比较会读取文件内容，完成的校验记录可供下次使用。"
             )
         action = "复核已预览的变更" if reviewed is not None else "完整内容校验" if deep else "分析差异"
+        if display_selection is not None:
+            action = "核对实时同步后剩余差异"
         self._set_status(f"正在{action} · {source_name} → {target_name}", "busy")
-        self._log(f"{'定时' if intent is SyncIntent.SCHEDULED else '手动'}{action}：{source} → {target}",
+        trigger = "自动" if display_selection is not None else "定时" if intent is SyncIntent.SCHEDULED else "手动"
+        self._log(f"{trigger}{action}：{source} → {target}",
                   feature="mirror", event=action)
         binding = self.settings.bound_vault_scope if intent is SyncIntent.SCHEDULED else None
         request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_MIRROR, intent, deep, reviewed,
-                              selected, VaultScope.from_record(binding) if binding is not None else None)
+                              selected, VaultScope.from_record(binding) if binding is not None else None,
+                              display_selection=display_selection)
         self._preview_request = request if intent is SyncIntent.PREVIEW else None
         self._start_worker(request)
 
@@ -1788,7 +1837,8 @@ class MainWindow(QMainWindow):
         self._pending_outcome = None
         self._operation = "analyze"
         self._job_started = time.monotonic()
-        self._begin_log_task("mirror", "analyze" if request.intent is SyncIntent.PREVIEW else "sync")
+        event = ("analyze_deep" if request.deep else "analyze") if request.intent is SyncIntent.PREVIEW else "sync"
+        self._begin_log_task("mirror", event)
         self._progress_key = None
         self._copy_started = 0.0
         self.progress_bar.setRange(0, 0)
@@ -1860,14 +1910,14 @@ class MainWindow(QMainWindow):
 
         status, payload = outcome
         if status == "cancelled":
-            self.plan = None
+            self._invalidate_plan()
             self._set_status("本轮已取消，尚未执行写入。已完成的校验记录可复用。", "warning")
             self.current_file.setText("已停止后续操作。")
             self.empty_title.setText("本轮已取消")
             self.empty_detail.setText("可以继续预览变更或启动新一轮同步。")
             self._log("任务已取消。", level="cancelled")
         elif status == "error":
-            self.plan = None
+            self._invalidate_plan()
             self._set_status("本轮未完成，请查看具体原因。", "error")
             self.current_file.setText(str(payload))
             self.current_file.setToolTip(str(payload))
@@ -1879,7 +1929,12 @@ class MainWindow(QMainWindow):
             if request.intent is not SyncIntent.PREVIEW or self._preview_request is request:
                 if self._preview_request is request and self._mirror_engine.prepared(payload) and payload.can_select_vaults:
                     self._reviewed_plan = payload
-                self._accept_plan(preview_copy(payload), scheduled)
+                display = payload if request.display_selection is not None else preview_copy(payload)
+                self._accept_plan(display, scheduled, initial=request.display_selection)
+                if request.display_selection is not None and self.plan is not None:
+                    self.preview_title.setText(f"实时同步后剩余差异 · {request.target_name}")
+                if request.intent is not SyncIntent.PREVIEW and self.plan and self.plan.can_execute and not self.plan.has_changes:
+                    self.preview_title.setText(f"同步后剩余差异 · {request.target_name}")
         else:
             self._accept_result(payload, request)
         self._preview_request = None
@@ -1887,18 +1942,24 @@ class MainWindow(QMainWindow):
         self.pages["transactions"].refresh_records()
         self._refresh_actions()
 
-    def _accept_plan(self, plan: SyncPlan, scheduled: bool) -> None:
+    def _display_plan(self, plan: SyncPlan, *, initial=None) -> bool:
         self.plan = plan
         if not self._plan_matches_paths():
             self._invalidate_plan()
             self._set_status("分析期间路径发生变化，请重新分析差异。", "warning")
-            return
+            return False
         source_name, target_name = self._endpoint_names()
         self.table_model.set_context(plan.source, plan.target, source_name, target_name)
-        self.vault_preview.set_groups(sync_groups(plan))
+        self.vault_preview.set_groups(sync_groups(plan), initial=initial)
         self._update_counts(plan)
         self.filter_tabs.setCurrentIndex(0)
         self._change_filter(0)
+        return True
+
+    def _accept_plan(self, plan: SyncPlan, scheduled: bool, *, initial=None) -> None:
+        if not self._display_plan(plan, initial=initial):
+            return
+        source_name, target_name = self._endpoint_names()
         self.progress_bar.setValue(1000)
         self.current_file.setText(f"分析完成于 {datetime.now():%H:%M:%S} · 尚未修改仓库；预览中的删除仅发生在{target_name}。")
         self.current_file.setToolTip("")
@@ -1945,9 +2006,20 @@ class MainWindow(QMainWindow):
             if counts["defer"]:
                 hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
             self._set_status(f"预览已就绪。{hint}", "success")
+        elif initial is not None:
+            self._set_status("实时同步后仍有差异，可查看明细。", "warning")
         self._refresh_actions()
 
     def _update_counts(self, plan: SyncPlan, totals=None) -> None:
+        if not plan.can_select_vaults:
+            self.preview_title.setText("差异预览未完成")
+            self.copy_summary.setText("待复制  未核实")
+            for action, value in self.stat_values.items():
+                value.setText("—")
+                self.stat_details[action].setText("扫描未完成")
+            for index, (name, _) in enumerate(FILTERS):
+                self.filter_tabs.setTabText(index, name)
+            return
         counts, size = totals if totals is not None else (plan.counts, plan.bytes_to_copy)
         source_name, target_name = self._endpoint_names()
         self.stat_values["add"].setText(f"{counts['add'] + counts['mkdir']:,}")
@@ -1971,8 +2043,19 @@ class MainWindow(QMainWindow):
     def _accept_result(self, result: SyncResult, request: SyncRequest) -> None:
         self.live_panels["mirror"].check_now()
         self.last_result = result
-        self.plan = None  # A result never leaves an executable stale preview behind.
+        self._reviewed_plan = None
         source_name, target_name = request.source_name, request.target_name
+        remaining = result.remaining_plan
+        if remaining is not None and self._display_plan(remaining, initial=result.selected_vaults):
+            self.preview_title.setText(f"同步后剩余差异 · {target_name}")
+            if remaining.can_execute and not remaining.has_changes and not remaining.pending_settings:
+                self.empty_title.setText("没有待同步的变更")
+                self.empty_detail.setText("本轮结束时已核对两端。可在“全部”中查看文件。")
+        else:
+            self._invalidate_plan()
+            self.preview_title.setText("剩余差异尚未核实")
+            self.empty_title.setText("需要重新预览变更")
+            self.empty_detail.setText(result.preview_error or "本轮结束前未取得完整清单。")
         summary = (
             f"{target_name}：复制 {result.copied_files:,} 个文件（{format_bytes(result.copied_bytes)}），"
             f"删除 {result.deleted_files:,} 个文件、{result.deleted_dirs:,} 个文件夹，"
@@ -1980,7 +2063,6 @@ class MainWindow(QMainWindow):
         )
         if getattr(result, "renamed_items", 0):
             summary += f" 重命名 {result.renamed_items:,} 项。"
-        self.copy_summary.setText(f"已复制  {format_bytes(result.copied_bytes)}")
         self.current_file.setText(summary)
         self.current_file.setToolTip(summary)
         self.speed_label.setText(f"用时 {result.duration_seconds:,.1f} 秒")
@@ -2014,8 +2096,10 @@ class MainWindow(QMainWindow):
                 self._log(error, level="error")
         for detail in result.pending_details():
             self._log(f"待同步配置：{detail}", level="warning")
-        self.preview_title.setText(f"本轮执行前记录 · 操作位置：{target_name}")
-        self.paths_panel.setToolTip(f"上方保留本轮执行前的记录，操作位置为{target_name}。")
+        for entry in result.deletion_log(request.target):
+            self._log(entry)
+        if result.preview_error:
+            self._log(f"剩余差异复核未完成：{result.preview_error}", level="warning")
 
     @Slot(object)
     def _on_progress(self, progress: Progress) -> None:
@@ -2075,7 +2159,7 @@ class MainWindow(QMainWindow):
             elapsed = now - started
             rate = max(0, progress.completed_bytes - initial_bytes) / max(0.1, elapsed)
             speed = f" · {format_bytes(rate)}/秒" if elapsed >= 0.15 else ""
-            label = "当前文件 " if progress.phase == "hash" else "总计 "
+            label = "当前文件 " if progress.phase in ("hash", "recheck") else "总计 "
             self.speed_label.setText(
                 f"{label}{format_bytes(progress.completed_bytes)} / {format_bytes(progress.total_bytes)}{speed}"
             )

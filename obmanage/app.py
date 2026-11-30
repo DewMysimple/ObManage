@@ -168,6 +168,35 @@ def _report_startup_rejection(message: str, *, gui: bool) -> None:
             pass
 
 
+def _connect_preview_output() -> None:
+    """Expose the console or caller's redirected handles in the windowed Windows build."""
+    if os.name != "nt" or sys.stdout is not None and sys.stderr is not None:
+        return
+    import _winapi
+    import msvcrt
+
+    channels = (("stdout", _winapi.STD_OUTPUT_HANDLE), ("stderr", _winapi.STD_ERROR_HANDLE))
+    if all(not _winapi.GetStdHandle(number) for _, number in channels):
+        ctypes.windll.kernel32.AttachConsole(wintypes.DWORD(-1))  # Attach to a console parent, if present.
+    process = _winapi.GetCurrentProcess()
+    for name, number in channels:
+        if getattr(sys, name) is not None:
+            continue
+        handle = _winapi.GetStdHandle(number)
+        if not handle:
+            continue
+        try:
+            duplicate = _winapi.DuplicateHandle(process, handle, process, 0, False, _winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                fd = msvcrt.open_osfhandle(duplicate, os.O_WRONLY | os.O_BINARY)
+            except OSError:
+                _winapi.CloseHandle(duplicate)
+                raise
+            setattr(sys, name, os.fdopen(fd, "w", buffering=1, encoding="utf-8"))
+        except OSError:
+            continue  # A desktop shortcut may have no writable output stream.
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ObManage — Obsidian 仓库管理")
     parser.add_argument("--state-dir", type=Path, help="设置、任务记录和恢复记录目录")
@@ -177,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deep", action="store_true", help="分析时完整校验文件内容")
     parser.add_argument("--smoke-test", type=Path, metavar="PNG", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.preview:
+        _connect_preview_output()
     temporary_state = tempfile.TemporaryDirectory(prefix="obmanage-ui-") if args.smoke_test and not args.state_dir else None
     state_dir = args.state_dir or (Path(temporary_state.name) if temporary_state else default_state_dir())
     try:
