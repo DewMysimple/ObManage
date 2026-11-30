@@ -71,6 +71,7 @@ from .pages.backup import BackupPlanTableModel, BackupPlanTableView, VaultBackup
 from .pages.archive import ArchivePage
 from .pages.common import FeaturePage, PathPicker
 from .pages.controls import DropDownCombo
+from .pages.create_vault import CreateVaultPage
 from .pages.vault_selection import CatalogPresentationCache, VaultSelection
 from .pages.vault_preview import WRITE_ACTIONS, VaultPreview, sync_groups
 from .vault_scope import VaultScope
@@ -951,6 +952,9 @@ class MainWindow(QMainWindow):
                     self.settings_document.features.get(feature.key, {}),
                     self.settings.local_path,
                 )
+            elif feature.key == "create_vault":
+                page = CreateVaultPage(self.state_dir, self.settings_document.feature(feature.key), self.pages["comsync"])
+                page.edit_preset_requested.connect(lambda: self._show_page("comsync"))
             elif feature.key == "transactions":
                 page = TransactionsPage(
                     self.state_dir, self.pages["comsync"], self.pages["trash_cleanup"],
@@ -1040,6 +1044,8 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentWidget(self.page_containers[key])
         self._current_page_key = key
         self.navigation_buttons[key].setChecked(True)
+        if isinstance(page, CreateVaultPage):
+            page.name_edit.setFocus()
         self.settings_document.selected_page = key
         feature = next(item for item in FEATURES if item.key == key)
         self.setWindowTitle(f"ObManage · {feature.title}")
@@ -1129,7 +1135,7 @@ class MainWindow(QMainWindow):
             return
         if not isinstance(page, VaultSelection) and page._task_kind in {
                 "execute", "sync", "archive", "clear", "clear_all", "finalize", "resolve", "restore", "rollback",
-                "实时同步", "开启实时同步"}:
+                "实时同步", "开启实时同步", "新建仓库"}:
             # A failed or cancelled writer can still have changed the filesystem.
             self._catalog_display.invalidate()
         worker = FeatureWorker(operation, cancellable=page.task_cancellable())

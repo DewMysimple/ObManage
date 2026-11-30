@@ -10,8 +10,9 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QPushButton
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QPlainTextEdit, QPushButton
 
 from obmanage.management.deployment import (
     BackupMaintenanceResult,
@@ -25,6 +26,7 @@ from obmanage.management.trash import TrashCleanupEngine
 from obmanage.models import PlanItem, SyncCancelled, SyncPlan
 from obmanage.paths import canonical
 from obmanage.pages.backup import VaultBackupPage
+from obmanage.pages.create_vault import CreateVaultPage
 from obmanage.pages.incremental import IncrementalPage
 from obmanage.management import comsync_workflow
 from obmanage.pages.distribution import ComSyncPage
@@ -185,12 +187,12 @@ def test_startup_migrates_authenticated_legacy_deployment_with_retention_off(
         dispose(application, window)
 
 
-def test_shell_registers_eight_pages_with_mirror_first(application, tmp_path):
+def test_shell_registers_nine_pages_with_mirror_first(application, tmp_path):
     window = MainWindow(tmp_path / "state")
     try:
         assert tuple(window.pages) == tuple(feature.key for feature in FEATURES)
         assert tuple(window.pages)[0] == "mirror"
-        assert len(window.pages) == 8
+        assert len(window.pages) == 9
         assert window.page_stack.currentWidget() is window.mirror_page
         assert window.navigation_buttons["mirror"].isChecked()
         assert "仓库镜像" in window.windowTitle()
@@ -198,10 +200,93 @@ def test_shell_registers_eight_pages_with_mirror_first(application, tmp_path):
         assert isinstance(window.pages["incremental"], IncrementalPage)
         assert isinstance(window.pages["statistics"], StatisticsPage)
         assert isinstance(window.pages["comsync"], ComSyncPage)
+        assert isinstance(window.pages["create_vault"], CreateVaultPage)
         assert isinstance(window.pages["trash_cleanup"], TrashCleanupPage)
         assert "页面正在初始化…" not in {label.text() for label in window.findChildren(QLabel)}
     finally:
         dispose(application, window)
+
+
+def test_new_vault_from_live_preset_needs_only_a_name_and_one_click(application, tmp_path):
+    collection, source, state = [tmp_path / n for n in ("collection", "template", "state")]
+    (source / ".obsidian").mkdir(parents=True)
+    (source / ".obsidian/app.json").write_bytes(b'{"theme":"custom"}')
+    (source / "欢迎.md").write_bytes(b"original")
+    window = MainWindow(state)
+    window.show()
+    try:
+        preset, page = window.pages["comsync"], window.pages["create_vault"]
+        preset.root_picker.set_value(str(collection))
+        preset.source_picker.set_value(str(source))
+        window.navigation_buttons["create_vault"].click()
+        assert page.source_edit.text() == str(source) and ".obsidian" in page.component_label.text()
+        assert page.root_edit.text() == str(collection)
+        assert not page.create_button.isEnabled()
+        page.name_edit.setText("资料库")
+        assert page.destination_edit.text() == str(collection / "资料库")
+        page.create_button.click()
+        worker = window._feature_worker
+        assert worker is not None and worker.confirmation_exchange is None
+        assert not page.create_button.isEnabled()
+        wait_until(application, lambda: not window.busy)
+        assert "已新建" in page.status_label.text()
+        assert not page.name_edit.text()
+        assert (collection / "资料库/.obsidian/app.json").read_bytes() == b'{"theme":"custom"}'
+        assert (source / "欢迎.md").exists() and not (collection / "资料库/欢迎.md").exists()
+        assert any(entry.feature == page.page_key and entry.level == "success" for entry in window._log_entries)
+        page.name_edit.setText("资料库")
+        QTest.keyClick(page.name_edit, Qt.Key.Key_Return)
+        wait_until(application, lambda: not window.busy)
+        assert "同名" in page.status_label.text()
+        assert page.name_edit.text() == "资料库"
+        page.edit_preset.click()
+        assert window._current_page_key == "comsync"
+    finally:
+        dispose(application, window)
+
+
+def test_new_vault_folder_chooser_and_saved_location(application, tmp_path, monkeypatch):
+    state, root = tmp_path / "state", tmp_path / "collection"
+    group = root / "group"
+    group.mkdir(parents=True)
+    window = MainWindow(state)
+    try:
+        page = window.pages["create_vault"]
+        window._show_page("create_vault")
+        def choose(path, button):
+            monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(path))
+            button.click()
+        choose(root, page.browse_root)
+        choose(group, page.browse_subfolder)
+        assert page.subfolder_edit.text() == "group"
+        choose(tmp_path, page.browse_subfolder)
+        assert page.subfolder_edit.text() == "group" and "以内" in page.status_label.text()
+        page.name_edit.setText("one")
+        page.name_edit.returnPressed.emit()
+        wait_until(application, lambda: not window.busy)
+        assert (group / "one/.obsidian/app.json").is_file()
+        page.subfolder_edit.setText("new/team")
+        page.name_edit.setText("two")
+        assert window._persist()
+        page.create_button.click()
+        wait_until(application, lambda: not window.busy)
+        assert (root / "new/team/two/File/Note").is_dir()
+    finally:
+        dispose(application, window)
+    reopened = MainWindow(state)
+    try:
+        page = reopened.pages["create_vault"]
+        assert page.root_edit.text() == str(root) and page.subfolder_edit.text() == "new/team"
+        assert not page.name_edit.text()
+        page.reset_root.click()
+        assert not page.subfolder_edit.text() and page.root_edit.text() == reopened.pages["comsync"].root_picker.value
+        page.name_edit.setText("three")
+        page.set_external_recovery_pending(True)
+        assert not page.create_button.isEnabled()
+        page.start_creation()
+        assert not reopened.busy
+    finally:
+        dispose(application, reopened)
 
 
 def test_all_path_selectors_share_three_choices_and_runtime_uses_single_task_slot(application, tmp_path, monkeypatch):

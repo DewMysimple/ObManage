@@ -15,6 +15,7 @@ supersedes: null
 
 | 时间 | 类型 | 目标 | 状态 | 主题 | 日志 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-11-30 | feature | - | archived | create-vault-workbench | [新建仓库工作台](./2026-11-30-新建仓库工作台.md) |
 | 2026-11-30 | bug | - | archived | open-vault-settings-recheck | [打开仓库时复核活动配置](./2026-11-30-打开仓库时复核活动配置.md) |
 | 2026-11-29 | feature | - | archived | vault-preview-selection | [按仓库浏览与选择变更](./2026-11-29-按仓库浏览与选择变更.md) |
 | 2026-11-27 | feature | - | archived | realtime-local-to-portable | [镜像与备份实时同步](./2026-11-27-镜像与备份实时同步.md) |

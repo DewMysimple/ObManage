@@ -302,6 +302,10 @@ def test_every_management_page_fits_width_and_bottom_actions_are_reachable(
             "comsync": (
                 window.pages["comsync"].execute_button,
             ),
+            "create_vault": (
+                window.pages["create_vault"].create_button,
+                window.pages["create_vault"].edit_preset,
+            ),
             "trash_cleanup": (window.pages["trash_cleanup"].clear_button,),
             "archive": (window.pages["archive"].execute_button,),
             "transactions": (

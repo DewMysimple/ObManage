@@ -572,7 +572,7 @@ def _ascend(path: str, count: int) -> str:
     return value
 
 
-def _resolve_component_source(component: DeploymentComponent) -> tuple[str, str]:
+def resolve_component_source(component: DeploymentComponent) -> tuple[str, str]:
     if not component.component_id.strip():
         raise DeploymentError("组件编号不能为空。")
     if not component.source.strip():
@@ -1157,7 +1157,7 @@ class DeploymentEngine:
                 _cancelled(cancel)
                 if not selection.target.target_id.strip():
                     raise DeploymentError("目标编号不能为空。")
-                source_path, source_authorization_root = _resolve_component_source(
+                source_path, source_authorization_root = resolve_component_source(
                     selection.component
                 )
                 destination_parts = _relative_parts(selection.component.destination, field_name="目标子目录")
@@ -1321,7 +1321,8 @@ class DeploymentEngine:
             (item.target_root for item in plan.targets),
         )
 
-    def _revalidate_source(self, tree: FrozenTree, cancel: threading.Event | None) -> None:
+    @staticmethod
+    def revalidate_source(tree: FrozenTree, cancel: threading.Event | None) -> None:
         if volume_identity(tree.root) != tree.volume:
             raise DeploymentError(f"来源磁盘身份已改变：{tree.root}")
         current = _scan_tree(tree.root, cancel, None)
@@ -1331,7 +1332,7 @@ class DeploymentEngine:
     def _revalidate_component_source(self, item: DeploymentTargetPlan,
                                      cancel: threading.Event | None) -> None:
         if not item.ensure_directory:
-            self._revalidate_source(item.source_tree, cancel)
+            self.revalidate_source(item.source_tree, cancel)
             return
         _cancelled(cancel)
         current = _directory_tree(item.source_path)
@@ -1419,6 +1420,16 @@ class DeploymentEngine:
     def _copy_frozen_tree(self, tree: FrozenTree, stage: str, cancel: threading.Event | None,
                           notify: Callable[[str, int, int], None] | None = None, *,
                           durable: bool = False) -> None:
+        self.copy_tree_files(tree, stage, cancel, notify, durable=durable)
+        manifest, _ = _manifest_tree(stage, cancel)
+        if manifest != tree.manifest():
+            raise DeploymentError(f"暂存目录校验不一致：{stage}")
+
+    @staticmethod
+    def copy_tree_files(tree: FrozenTree, stage: str, cancel: threading.Event | None,
+                        notify: Callable[[str, int, int], None] | None = None, *,
+                        durable: bool = False) -> None:
+        """Copy from a frozen source. The caller verifies its complete staged tree before publication."""
         directories = [entry for entry in tree.entries if entry.snapshot.kind == "dir"]
         for entry in sorted(directories, key=lambda value: (value.relative_path.count("/"),
                                                              _case_key(value.relative_path))):
@@ -1472,13 +1483,6 @@ class DeploymentEngine:
             completed_bytes += copied
             if notify:
                 notify(entry.relative_path, number, completed_bytes)
-        # One stable whole-tree pass verifies every staged byte and the final
-        # directory manifest.  A second per-file target hash immediately before
-        # this pass read every staged file twice without strengthening the
-        # transaction boundary.
-        manifest, _ = _manifest_tree(stage, cancel)
-        if manifest != tree.manifest():
-            raise DeploymentError(f"暂存目录校验不一致：{stage}")
 
     def _cleanup_stage(self, batch_id: str, record: JournalTarget) -> None:
         if not record.stage_path or snapshot(record.stage_path) is None:
