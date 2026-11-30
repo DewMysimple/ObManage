@@ -15,6 +15,7 @@ supersedes: null
 
 | 时间 | 类型 | 目标 | 状态 | 主题 | 日志 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-11-30 | test | - | archived | realtime-preview-removable-drive-verification | [移动硬盘恢复后的镜像实盘复测](./2026-11-30-移动硬盘恢复后的镜像实盘复测.md) |
 | 2026-11-30 | feature | - | archived | create-vault-workbench | [新建仓库工作台](./2026-11-30-新建仓库工作台.md) |
 | 2026-11-30 | bug | - | archived | open-vault-settings-recheck | [打开仓库时复核活动配置](./2026-11-30-打开仓库时复核活动配置.md) |
 | 2026-11-30 | bug | - | archived | realtime-initial-preview-cache | [实时同步开启与预览耗时](./2026-11-30-实时同步开启与预览耗时.md) |
