@@ -80,6 +80,7 @@ def test_manual_preview_then_sync_and_repeat(application, window, monkeypatch, d
     assert widget.plan.can_execute
     assert widget.plan.counts["delete"] == 1
     assert widget.plan.counts["skip"] == 1
+    assert any("复用校验记录 0 个文件，需按内容核对 1 个路径" in e.message for e in widget._log_entries)
     assert widget.sync_button.isEnabled()
     if deep_after_preview:
         widget.deep_button.click()
@@ -112,6 +113,35 @@ def test_manual_preview_then_sync_and_repeat(application, window, monkeypatch, d
     pump_until(application, lambda: not widget.busy)
     assert widget.plan.bytes_to_copy == 0
     assert not widget.plan.has_changes
+    assert any("复用校验记录 3 个文件，需按内容核对 0 个路径" in e.message for e in widget._log_entries)
+
+
+def test_interrupted_copy_logs_cancelled_with_verified_skips(application, window, monkeypatch):
+    widget, source, target = window
+    for root in (source, target):
+        (root / "same.md").write_bytes(b"same")
+    (source / "first.md").write_bytes(b"first")
+    (source / "second.md").write_bytes(b"second")
+    (target / "keep.md").write_bytes(b"keep until copies finish")
+    widget.analyze_button.click()
+    pump_until(application, lambda: not widget.busy)
+    execute = widget._mirror_engine.execute
+
+    def stop_after_copy(plan, *, cancel, progress, **kwargs):
+        def report(event):
+            if event.phase == "copied":
+                cancel.set()
+            progress(event)
+        return execute(plan, cancel=cancel, progress=report, **kwargs)
+
+    monkeypatch.setattr(widget._mirror_engine, "execute", stop_after_copy)
+    widget.sync_button.click()
+    pump_until(application, lambda: not widget.busy)
+    assert widget.last_result.status == "cancelled" and widget.last_result.copied_files == 1
+    entries = [e for e in widget._log_entries if e.task == widget._log_entries[-1].task]
+    assert any(e.level == "cancelled" and "跳过 1 个文件" in e.message for e in entries)
+    assert all(e.level != "error" for e in entries)
+    assert (target / "keep.md").is_file()
 
 
 def test_schedule_binding_target_change_and_tray(application, window, monkeypatch):

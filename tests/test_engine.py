@@ -1411,6 +1411,8 @@ def test_cancel_after_copied_file_prevents_all_deletions_and_can_resume(mirror):
     put(source, "a.md", b"first copied file")
     put(source, "b.md", b"second copied file")
     put(target, "obsolete.md", b"keep until copies complete")
+    for root in (source, target):
+        put(root, "unchanged.md", b"already equal")
     plan = analyze(engine, source, target)
     cancelled = Event()
 
@@ -1418,7 +1420,8 @@ def test_cancel_after_copied_file_prevents_all_deletions_and_can_resume(mirror):
         if event.phase == "copied":
             cancelled.set()
 
-    require_rejected(lambda: engine.execute(plan, cancel=cancelled, progress=stop_after_copy))
+    result = engine.execute(plan, cancel=cancelled, progress=stop_after_copy)
+    assert result.status == "cancelled" and result.skipped_files == 1 and result.copied_files == 1
 
     assert (target / "obsolete.md").read_bytes() == b"keep until copies complete"
     copied = [path for path in target.iterdir() if path.name in {"a.md", "b.md"}]

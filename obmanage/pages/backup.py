@@ -673,6 +673,7 @@ class VaultBackupPage(FeaturePage):
             f"更新 {counts['update']}，重命名 {counts['rename']}，"
             f"删除 {counts['delete']} 文件 / {counts['rmdir']} 文件夹，"
             f"排除视频 {counts['exclude']}，跳过 {counts['skip']}。"
+            + (f" {plan.analysis_summary}。" if plan.analysis_summary else "")
         )
         if counts["defer"]:
             for path in plan.pending_settings:

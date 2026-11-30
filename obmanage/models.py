@@ -42,6 +42,7 @@ class SyncPlan:
     vaults: VaultLayout = field(default_factory=VaultLayout)
     selected_vaults: frozenset[str] | None = None
     source_groups: frozenset[str] = field(default_factory=frozenset, repr=False)
+    analysis_summary: str = field(default="", repr=False, compare=False)
 
     def group_keys(self):
         if self.selected_vaults is not None:

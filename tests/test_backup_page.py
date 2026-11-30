@@ -233,6 +233,8 @@ def test_reviewed_backup_applies_visible_changes_without_dialog(application, tmp
         page.deep_button.click()
         wait_until(application, lambda: not window.busy)
         assert page.plan.counts["exclude"] == 1
+        assert any("需按内容核对 0 个路径" in e.message and "结束复核" in e.message
+                   for e in window._log_entries)
         assert (dst / "old.md").exists()
         page.execute_button.click()
         wait_until(application, lambda: not window.busy)

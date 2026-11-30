@@ -1919,6 +1919,7 @@ class MainWindow(QMainWindow):
             f"分析完成：以下操作仅发生在 {target_name} {plan.target}；新增 {counts['add']} 文件 / {counts['mkdir']} 文件夹，"
             f"更新 {counts['update']}，重命名 {counts.get('rename', 0)}，删除 {counts['delete']} 文件 / {counts['rmdir']} 文件夹，"
             f"跳过 {counts['skip']}，待复制 {format_bytes(plan.bytes_to_copy)}。"
+            + (f" {plan.analysis_summary}。" if plan.analysis_summary else "")
         )
         if counts["defer"]:
             for path in plan.pending_settings:
@@ -1998,7 +1999,7 @@ class MainWindow(QMainWindow):
                 self._notify(f"{target_name}有配置待同步", message, warning=True)
         elif result.status == "cancelled":
             self._set_status(f"已取消更新{target_name}，已完成部分保留；{source_name}只读取。请重新分析。", "warning")
-            self._log(f"同步已取消：{summary}")
+            self._log(f"同步已取消：{summary}", level="cancelled")
         else:
             if result.preflight_failed:
                 self._set_status("执行前复核失败，仓库尚未修改。请重新预览变更。", "warning")
@@ -2008,8 +2009,9 @@ class MainWindow(QMainWindow):
                 self._set_status(f"{target_name}本轮同步未完成，已停止后续操作。请查看日志并重新分析。", "error")
             self._log(f"同步未完成：{summary}")
             self._notify(f"{target_name}更新未完成", result.errors[0] if result.errors else "请查看日志。", warning=True)
-        for error in result.errors:
-            self._log(error, level="error")
+        if result.status != "cancelled":
+            for error in result.errors:
+                self._log(error, level="error")
         for detail in result.pending_details():
             self._log(f"待同步配置：{detail}", level="warning")
         self.preview_title.setText(f"本轮执行前记录 · 操作位置：{target_name}")

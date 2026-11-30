@@ -67,7 +67,8 @@ class RealtimePanel(QFrame):
         self.check_button = QPushButton("立即核对并同步")
         self.check_button.setToolTip("核对两端全部受管内容，补齐本机已保存的变化。")
         self.toggle = QPushButton()
-        self.toggle.setToolTip("自动将本机已保存的变化同步到移动硬盘，包括已复核的删除。")
+        self.toggle.setToolTip("首次核对会复用两端快照均未变的文件校验记录。开启后自动同步本机已保存的变化。\n"
+                               "文件内容改变但快照完全相同时可能跳过，可点“立即核对并同步”重读已绑定的内容。")
         row.addWidget(self.check_button)
         self.rebind = QPushButton("重新绑定")
         self.rebind.setToolTip("重新核对当前位置的卷、目录和完整差异，再确认开启。")
@@ -166,8 +167,11 @@ class RealtimePanel(QFrame):
         self.set_status(f"同步中 · {event.message or event.relative_path}")
 
     def task_confirmation(self, prompt):
-        return (self._task_kind == "开启实时同步" and self.matches()
-                and not self.host._recovery_page_keys() and not self.overlap_error())
+        ready = (self._task_kind == "开启实时同步" and self.matches()
+                 and not self.host._recovery_page_keys() and not self.overlap_error())
+        if ready and prompt.payload.analysis_summary:
+            self.host._log(prompt.payload.analysis_summary + "。", feature=self.page_key, event="开启实时同步")
+        return ready
 
     def overlap_error(self):
         source, target = self.paths()

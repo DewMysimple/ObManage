@@ -79,6 +79,8 @@ def test_native_saved_event_to_target_and_tray_without_extra_confirmation(app, s
     window, local, mirror, backup = shell
     dest = mirror if key == "mirror" else backup
     panel = enable(app, window, key)
+    assert any(e.feature == key and e.event == "开启实时同步" and "复用校验记录" in e.message
+               for e in window._log_entries)
     tick(app, window)
     assert not panel.pending and not panel.issues
     assert panel.last_success

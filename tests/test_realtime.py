@@ -1,5 +1,6 @@
 """Real filesystem and native notification checks, in isolated disposable repositories."""
 import ctypes
+import hashlib
 import os
 import struct
 import threading
@@ -14,6 +15,8 @@ from obmanage.models import SyncCancelled, SyncError
 from obmanage.paths import identity, native, snapshot
 from obmanage.realtime_store import LiveCopyRecords, RealtimeStore
 from obmanage.realtime_watch import DirectoryWatch, changed_names
+from obmanage.scanning.metrics import ScanMetrics
+from obmanage.store import BaselineStore
 
 
 class Pair:
@@ -50,6 +53,127 @@ def test_confirm_first_diff_or_cancel_without_writes(pair):
     pair.enable()
     assert not (pair.dst / "已有.md").exists()
     assert pair.run().issues == {}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cancelled_initial_check_retains_verified_files_for_next_preview(pair, reverse):
+    engine = live.SyncEngine(pair.state)
+    for root in (pair.src, pair.dst):
+        (root / "保留.md").write_bytes(b"keep")
+        (root / "later.md").write_bytes(b"old")
+    first, second = (pair.dst, pair.src) if reverse else (pair.src, pair.dst)
+    original = engine.analyze(str(first), str(second), mode=pair.mode)
+    assert original.counts["skip"] == 2
+    changed = pair.src / "later.md"
+    before = changed.stat()
+    changed.write_bytes(b"new")
+    os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+    for root in (pair.src, pair.dst):
+        (root / "first.md").write_bytes(b"fresh")
+
+    def cancel_after_new_record(event):
+        if event.phase == "compare" and event.relative_path == "first.md":
+            pair.cancel.set()
+
+    with pytest.raises(SyncCancelled):
+        live.enable_realtime(pair.state, str(pair.src), str(pair.dst), pair.mode, pair.cancel,
+                             cancel_after_new_record, lambda _: pytest.fail("cancelled before confirmation"))
+    with closing(BaselineStore(pair.state)) as cache:
+        assert "保留.md" in cache.records(original.pair_id)
+    assert not (pair.state / "realtime.sqlite3").exists()
+
+    metrics = ScanMetrics()
+    with metrics.activate():
+        plan = engine.analyze(str(pair.src), str(pair.dst), mode=pair.mode, for_review=True)
+    assert plan.can_execute and plan.counts["update"] == 1 and plan.counts["skip"] == 2
+    assert metrics.counts["hash_files"] == 2 and metrics.counts["hash_bytes"] == 6
+    assert "复用校验记录 2 个文件，需按内容核对 1 个路径" in plan.analysis_summary
+    assert (pair.dst / "later.md").read_bytes() == b"old"
+
+
+def test_initial_agreement_uses_reverse_proof_and_end_inventories(pair):
+    for root in (pair.src, pair.dst):
+        (root / "folder").mkdir()
+        (root / "folder/old.md").write_bytes(b"agreed")
+        (root / "保留.md").write_bytes(b"keep")
+    engine = live.SyncEngine(pair.state)
+    reverse = engine.analyze(str(pair.dst), str(pair.src), mode=pair.mode)
+    assert reverse.counts["skip"] == 2
+    (pair.src / "folder/new.md").write_bytes(b"new")
+    (pair.dst / "obsolete.md").write_bytes(b"obsolete")
+    pair.enable()
+    with closing(RealtimeStore(pair.state)) as store:
+        rows = store.records(pair.token, None)
+    assert rows.keys() == {"folder", "folder/new.md", "folder/old.md", "保留.md"}
+    for row in rows.values():
+        assert row.source == snapshot(pair.src / row.source_name)
+        assert row.target == snapshot(pair.dst / row.target_name)
+        if row.source["kind"] == "file":
+            assert row.digest == hashlib.sha256((pair.dst / row.target_name).read_bytes()).hexdigest()
+    with closing(BaselineStore(pair.state)) as cache:
+        assert "folder/old.md" in cache.records(reverse.pair_id)
+        assert "folder/old.md" not in cache.records(reverse.context["reverse_pair_id"])
+
+    # Rebinding an already equal pair reads each directory once per endpoint
+    # before the dialog and once after it, without rereading file contents.
+    metrics = ScanMetrics()
+    with metrics.activate():
+        pair.enable()
+    assert metrics.counts["baseline_hits"] == 3 and metrics.counts["hash_files"] == 0
+    assert metrics.counts["directory_enumerations"] == 8
+
+
+def test_cancel_during_checkpoint_creation_rolls_back_binding(pair, monkeypatch):
+    (pair.dst / "保留.md").write_bytes(b"keep")
+    original = RealtimeStore.save
+
+    def cancel_after_last_save(store, token, row):
+        original(store, token, row)
+        pair.cancel.set()
+
+    monkeypatch.setattr(RealtimeStore, "save", cancel_after_last_save)
+    with pytest.raises(SyncCancelled):
+        pair.enable()
+    with closing(RealtimeStore(pair.state)) as store:
+        assert store.db.execute("SELECT COUNT(*) FROM bindings").fetchone() == (0,)
+        assert store.db.execute("SELECT COUNT(*) FROM agreed").fetchone() == (0,)
+    metrics = ScanMetrics()
+    with metrics.activate():
+        plan = live.SyncEngine(pair.state).analyze(str(pair.src), str(pair.dst), mode=pair.mode)
+    assert plan.can_execute and metrics.counts["baseline_hits"] == 1 and metrics.counts["hash_files"] == 0
+
+
+def test_changed_active_setting_cannot_seed_a_partial_binding(pair):
+    for root in (pair.src, pair.dst):
+        (root / ".obsidian").mkdir()
+        (root / ".obsidian/app.json").write_bytes(b"old")
+    (pair.dst / "obsolete.md").write_bytes(b"keep")
+
+    def approve_after_edit(plan):
+        (pair.dst / ".obsidian/app.json").write_bytes(b"independent edit")
+        return True
+
+    with pytest.raises(SyncError, match="app.json"):
+        pair.enable(approve_after_edit)
+    assert not (pair.state / "realtime.sqlite3").exists()
+    assert (pair.dst / ".obsidian/app.json").read_bytes() == b"independent edit"
+    assert (pair.dst / "obsolete.md").exists() and (pair.dst / "保留.md").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file snapshots can survive an in-place same-size edit")
+def test_explicit_content_check_preserves_target_edit_hidden_from_initial_quick_check(pair):
+    target = pair.dst / "保留.md"
+    target.write_bytes(b"keep")
+    engine = live.SyncEngine(pair.state)
+    assert engine.analyze(str(pair.dst), str(pair.src), mode=pair.mode).counts["skip"] == 1
+    before = snapshot(target)
+    target.write_bytes(b"edit")
+    os.utime(target, ns=(target.stat().st_atime_ns, before["mtime_ns"]))
+    assert snapshot(target) == before
+    pair.enable()
+    assert (pair.src / target.name).read_bytes() == b"keep"
+    assert target.name in pair.run().issues
+    assert target.read_bytes() == b"edit"
 
 
 def test_single_save_skips_unrelated_files_and_directories(pair, monkeypatch):

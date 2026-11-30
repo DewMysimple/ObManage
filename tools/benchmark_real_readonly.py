@@ -64,6 +64,7 @@ def _shape(result, mode):
             plan = pair[side]
             if plan is not None:
                 plan.pop("created_at")
+                plan.pop("analysis_summary", None)  # Wall times and cache hits vary between identical plans.
                 context = plan["context"]
                 # Older revisions expose the same grouping inputs in their paired inventories.
                 if "vaults" not in plan:

@@ -18,7 +18,6 @@ from .paths import (canonical, checked_child_snapshot, identity, native, overlap
                     revalidate_roots, snapshot, validate_root_pair, validate_roots, validate_state_separation)
 from .realtime_store import Agreed, LiveCopyRecords, RealtimeStore, path_key
 from .realtime_watch import require_closed_writer
-from .store import BaselineStore
 from .vault_scope import VaultLayout, VaultScope
 
 
@@ -89,7 +88,8 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
     _require_disjoint(source, target, automatic)
     require_recovery_clear(state_dir)
     engine = SyncEngine(state_dir)
-    plan = engine.analyze(source, target, mode=mode, deep=True, cancel=cancel, progress=progress)
+    plan = engine.analyze(source, target, mode=mode, for_review=True, collect_agreement=True,
+                          cancel=cancel, progress=progress)
     if not plan.can_select_vaults:
         raise SyncError("\n".join(plan.errors))
     approved = confirm(plan)
@@ -99,6 +99,8 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
         plan = engine.select_vaults(plan, approved)
     if not plan.can_execute:
         raise SyncError("\n".join(plan.errors))
+    if plan.pending_settings:
+        raise SyncError(f"所选配置仍待核对，请在保存完成后重新开启实时同步：{plan.pending_settings[0]}")
     _cancelled(cancel)
     require_recovery_clear(state_dir)
     _require_disjoint(source, target, automatic)
@@ -106,12 +108,14 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
         # This is the user's explicit, itemized first synchronization, including an empty source.
         result = engine.execute(plan, allow_empty=plan.source_empty, cancel=cancel, progress=progress)
         if result.status == "cancelled":
-            raise SyncCancelled()
+            raise SyncCancelled("\n".join(result.errors))
+        if result.status == "pending":
+            raise SyncError(f"{result.pending_summary()} 实时同步尚未开启。\n" + "\n".join(result.pending_details()))
         if result.status != "success":
             raise SyncError("\n".join(result.errors))
         expected_root = result.target_root
     else:
-        engine.validate_plan(plan, cancel=cancel)
+        engine.validate_plan(plan, cancel=cancel, progress=progress)
         expected_root = plan.context["target_root"]
     roots = validate_roots(source, target)
     roots["configured_paths"] = [canonical(source), canonical(target)]
@@ -124,29 +128,26 @@ def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, 
     revalidate_roots(plan.context, target_root=expected_root)
     if identity(roots["target_root"]) != identity(expected_root):
         raise SyncError("建立实时记录时目标目录已被替换。")
-    with closing(BaselineStore(state_dir)) as cache, closing(RealtimeStore(state_dir)) as store:
-        verified = {path_key(name): row for name, row in cache.records(plan.pair_id).items()}
-        protected = plan.context["protected_target_directories"]
+    agreement = plan.context["agreement"]
+    if agreement.inventories is None:
+        raise SyncError("首次同步缺少已复核的两端清单。")
+    sources, targets = agreement.inventories
+    target_names = {path_key(n): n for n in targets}
+    with closing(RealtimeStore(state_dir)) as store:
         with store.db:
             token = store.bind(mode, roots)
-            for name, src in plan.context["source_entries"].items():
+            for name, src in sources.items():
                 _cancelled(cancel)
                 if scope is not None and not scope.includes(name, "mkdir" if src["kind"] == "dir" else "add"):
                     continue
-                if src["kind"] == "file":
-                    row = verified.get(path_key(name))
-                    if not row or row[0] != src:
-                        raise SyncError(f"建立实时记录时来源快照已改变：{name}")
-                    _, b, digest = row
-                else:
-                    _, b = checked_child_snapshot(roots["target"], name)
-                    if not b or b["kind"] != "dir":
-                        raise SyncError(f"建立实时记录时目标目录已改变：{name}")
-                    digest = ""
-                target_name = name
-                if src["kind"] == "dir" and (_key(name) in protected or scope is not None):
-                    target_name = _spelling(roots["target"], name)
-                store.save(token, Agreed(name, target_name, src, b, digest))
+                target_name = target_names.get(path_key(name))
+                dst = targets.get(target_name)
+                digest = agreement.digests.get(name) if src["kind"] == "file" else ""
+                if dst is None or dst["kind"] != src["kind"] or digest is None:
+                    raise SyncError(f"首次同步缺少已核对的目标或文件校验记录：{name}")
+                store.save(token, Agreed(name, target_name, src, dst, digest))
+            _check_binding(roots)
+            _cancelled(cancel)
         return token
 
 

@@ -23,7 +23,7 @@ import weakref
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, TimeoutError, wait
 from contextlib import ExitStack, nullcontext
 from contextvars import copy_context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 from typing import Callable, Mapping
@@ -57,6 +57,14 @@ _ENGINE_TASK_LOCK = threading.Lock()
 SYNC_MODE_MIRROR = "mirror"
 SYNC_MODE_NO_VIDEO = "no_video"
 _SYNC_MODES = frozenset((SYNC_MODE_MIRROR, SYNC_MODE_NO_VIDEO))
+
+
+@dataclass
+class _MirrorAgreement:
+    """Evidence for a new realtime binding, held only for its initial mirror."""
+
+    digests: dict[str, str] = field(default_factory=dict)
+    inventories: tuple[dict[str, dict], dict[str, dict]] | None = None
 
 
 @dataclass
@@ -652,16 +660,18 @@ class SyncEngine:
     @scan_task("mirror")
     def analyze(self, source: str, target: str, *, deep: bool = False,
                 mode: str = SYNC_MODE_MIRROR, for_execution: bool = False, for_review: bool = False,
-                cancel: threading.Event | None = None, progress: ProgressCallback = None) -> SyncPlan:
+                collect_agreement: bool = False, cancel: threading.Event | None = None,
+                progress: ProgressCallback = None) -> SyncPlan:
         """Default and deep previews verify the end inventories. An interactive quick
         preview can bind the observed inventories for full verification when clicked.
+        Realtime setup can also retain the verified digests through that verification.
         """
         return self._analyze(source, target, deep=deep, mode=mode, cancel=cancel, progress=progress,
-                             for_execution=for_execution, for_review=for_review)
+                             for_execution=for_execution, for_review=for_review, collect_agreement=collect_agreement)
 
     def _analyze(self, source, target, *, deep=False, mode=SYNC_MODE_MIRROR,
                  cancel=None, progress=None, views=None, shared_store=None,
-                 defer_final=False, for_execution=False, for_review=False):
+                 defer_final=False, for_execution=False, for_review=False, collect_agreement=False):
         if not self._lock.acquire(blocking=False):
             raise SyncError("已有同步任务运行中。")
         plan = SyncPlan(source=str(source), target=str(target), mode=mode)
@@ -682,10 +692,13 @@ class SyncEngine:
             context["mode"] = mode
             if for_review or for_execution:
                 context["settings_digests"] = {}
+            if collect_agreement:
+                context["agreement"] = _MirrorAgreement()
             self._check_state_location(context["source"], context["target"])
             plan.source, plan.target = context["source"], context["target"]
             plan.pair_id = context["pair_id"]
             plan.context = context
+            scan_start = time.perf_counter()
             if views is None:
                 source_entries, source_excluded = _scan_side("source_scan", plan.source, cancel, progress, mode=mode)
                 target_entries, target_excluded = _scan_side("target_scan", plan.target, cancel, progress, mode=mode)
@@ -700,11 +713,18 @@ class SyncEngine:
                         raise SyncError("扫描清单范围、模式或根身份不匹配。")
                 source_entries, source_excluded = source_view.dictionaries()
                 target_entries, target_excluded = target_view.dictionaries()
+            compare_start = time.perf_counter()
             if store is None:
                 store = BaselineStore(self.state_dir)
-            self._plan_from_manifests(plan, source_entries, target_entries,
+            hits, content_paths = self._plan_from_manifests(plan, source_entries, target_entries,
                 source_excluded, target_excluded, store, deep=deep, cancel=cancel, progress=progress)
+            compare_end = time.perf_counter()
             _cancelled(cancel)
+            if views is None:
+                plan.analysis_summary = (
+                    f"扫描两端清单 {compare_start - scan_start:.1f} 秒，比较差异 {compare_end - compare_start:.1f} 秒"
+                    f"（复用校验记录 {hits:,} 个文件，需按内容核对 {content_paths:,} 个路径）"
+                )
             if not defer_final:
                 review = for_review and not deep
                 immediate_write = for_execution and not plan.source_empty and plan.can_execute and plan.has_changes
@@ -715,6 +735,8 @@ class SyncEngine:
                 else:
                     self._validate_analysis_manifests(plan, cancel)
                     context["validated"] = True
+                    if plan.analysis_summary:
+                        plan.analysis_summary += f"，结束复核 {time.perf_counter() - compare_end:.1f} 秒"
             if "settings_digests" in context:
                 _forget_pending(store, plan, {n for n, pair in context["settings_digests"].items()
                                               if pair == (None, None)})
@@ -759,6 +781,8 @@ class SyncEngine:
                              deep=False, cancel=None, progress=None):
         """Compare this epoch's metadata. Never grants final validation itself."""
         context = plan.context
+        agreement = context.get("agreement")
+        hits = content_paths = 0
         hash_pool = None
         try:
             context["source_entries"] = source_entries
@@ -819,6 +843,8 @@ class SyncEngine:
                 digests = None
                 if watch_setting:
                     cached = baseline_keys.get(key) or reverse_keys.get(key)
+                    if not cached:
+                        content_paths += 1
                     digests = (cached, cached) if cached else _observe_setting(plan, relative, cancel, progress, hash_pool)
                     settings_digests[relative] = digests
                     src, dst = source_entries[relative], target_entries.get(target_name)
@@ -840,24 +866,25 @@ class SyncEngine:
                     item = PlanItem("defer", relative, src["size"], "配置正在写入或被占用，留待下次同步")
                 elif dst is None:
                     item = PlanItem("add", relative, src["size"], "目标中不存在")
-                elif key in baseline_keys:
+                elif key in baseline_keys or key in reverse_keys:
+                    hits += 1
                     count("baseline_hits")
-                    item = PlanItem("skip", relative, src["size"], "两端与上次校验记录一致")
-                elif key in reverse_keys:
-                    # The opposite direction already durably owns this exact
-                    # equality claim. Do not duplicate N records/commits merely
-                    # because the user switches direction; both are read each run.
-                    count("baseline_hits")
-                    item = PlanItem("skip", relative, src["size"], "两端与反向同步的已校验记录一致")
+                    reason = "两端与上次校验记录一致" if key in baseline_keys else "两端与反向同步的已校验记录一致"
+                    item = PlanItem("skip", relative, src["size"], reason)
+                    if agreement is not None:
+                        agreement.digests[relative] = baseline_keys[key] if key in baseline_keys else reverse_keys[key]
                 elif src["size"] != dst["size"]:
                     item = PlanItem("update", relative, src["size"], "文件大小不同，以源端为准")
                 else:
                     if digests is None:
+                        content_paths += 1
                         digests = _hash_pair(source_reads.child(relative), src, target_reads.child(target_name),
                                              dst, cancel, progress, relative, hash_pool)
                     src_digest, dst_digest = digests
                     if src_digest == dst_digest:
                         store.save(plan.pair_id, relative, src, dst, src_digest)
+                        if agreement is not None:
+                            agreement.digests[relative] = src_digest
                         item = PlanItem("skip", relative, src["size"], "SHA-256 内容相同")
                     else:
                         # A confirmed mismatch supersedes every prior equality
@@ -882,6 +909,7 @@ class SyncEngine:
                     if (settings_digests is not None and dst["kind"] == "file"
                             and is_live_setting(relative, plan.vaults)
                             and source_entries.get(relative.rpartition("/")[0], {}).get("kind") == "dir"):
+                        content_paths += 1
                         digests = _observe_setting(plan, relative, cancel, progress, hash_pool)
                         settings_digests[relative] = digests
                         dst = target_entries[relative]
@@ -891,6 +919,7 @@ class SyncEngine:
                     _emit(progress, "compare", relative_path=relative,
                           message="目标多余项目", completed_files=len(plan.items), total_files=total)
             plan.items.extend(excluded_items)
+            return hits, content_paths
         finally:
             if hash_pool is not None:
                 hash_pool.shutdown(wait=True, cancel_futures=True)
@@ -1222,6 +1251,8 @@ class SyncEngine:
                 store.finalize_copy(
                     plan.pair_id, relative, expected, dst_state, pending.digest, temp_path,
                 )
+                if (agreement := plan.context.get("agreement")) is not None:
+                    agreement.digests[relative] = pending.digest
         pending.temp_path = ""
         _emit(
             progress,
@@ -1350,6 +1381,8 @@ class SyncEngine:
                     continue
                 raise SyncError(f"目标项目在同步期间发生变化，请重新分析差异：{relative}")
         self._require_target_names(plan, scanned)
+        if (agreement := plan.context.get("agreement")) is not None:
+            agreement.inventories = plan.context["source_entries"], scanned
 
     @staticmethod
     def _require_target_names(plan: SyncPlan, entries: dict[str, dict]) -> None:
@@ -1492,7 +1525,7 @@ class SyncEngine:
         self._check_state_location(plan.source, plan.target)
 
     def _validate_plan(self, plan: SyncPlan, cancel: threading.Event | None,
-                       progress: ProgressCallback, source_cache=None) -> None:
+                       progress: ProgressCallback, source_cache=None) -> dict[str, dict]:
         """Observe both current inventories after checking scope and preparing local state."""
         context = plan.context
         revalidate_roots(context)
@@ -1511,6 +1544,7 @@ class SyncEngine:
                        for item in plan.items):
                     raise SyncError("预览中将改名或删除的目标目录现含视频，请重新分析差异。")
         context["validated"] = True
+        return entries
 
     def validate_plan(self, plan: SyncPlan, *, cancel: threading.Event | None = None,
                       progress: ProgressCallback = None, report_pending=False) -> dict[str, str] | None:
@@ -1521,7 +1555,7 @@ class SyncEngine:
             with phase("execute_preflight"):
                 self._check_plan_scope(plan, cancel)
                 working = _settings_execution_plan(plan, allow_pending=report_pending)
-                self._validate_plan(working, cancel, progress)
+                target_entries = self._validate_plan(working, cancel, progress)
                 settings = working.context.get("settings_recheck")
                 if settings and settings.pending:
                     if not report_pending:
@@ -1533,6 +1567,8 @@ class SyncEngine:
                         store.close()
                     return settings.pending
                 plan.context["validated"] = True
+                if (agreement := working.context.get("agreement")) is not None:
+                    agreement.inventories = working.context["source_entries"], target_entries
                 return {} if report_pending else None
         finally:
             self._lock.release()
@@ -1593,6 +1629,7 @@ class SyncEngine:
                     pinned.callback(source_cache.close)
                 self._validate_plan(plan, cancel, progress, source_cache)
             preflight_complete = True
+            result.skipped_files = counts["skip"]
             expected_targets = {_key(path): state for path, state in context["target_entries"].items()}
             self._execution_target_states = expected_targets
             if registered and not (settings and settings.pending):
@@ -1741,7 +1778,6 @@ class SyncEngine:
                     started_copy_files += 1
                     self._copy_reviewed_setting(plan, item, store, cancel, progress, result, root_checkpoint,
                                                 expected_targets, total_copy_bytes, total_copy_files)
-            result.skipped_files = counts["skip"]
             _cancelled(cancel)
             # A case-only rename retains content identity. Update its own and
             # descendant skip baselines before the final filesystem barrier so
