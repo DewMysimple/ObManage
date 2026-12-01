@@ -1,18 +1,21 @@
-"""Execution-only read-cache oplocks for a local Windows exFAT mirror source."""
+"""Windows read-cache oplocks for mirror inventories and verified file contents."""
 from __future__ import annotations
 
 import ctypes
+import heapq
 import os
+import struct
 import threading
+import weakref
 from ctypes import wintypes as w
 
-from .paths import native
+from .content_evidence import FileEvidence, journal_generation
+from .paths import identity, native
 from .scanning.metrics import count
 
 
-# Bound kernel handles and pending I/O. Uncovered directories use live scans.
+# Bound outstanding oplock requests per observer. Untracked entries are checked directly.
 _HANDLE_LIMIT = 32768
-_PENDING = 0x103  # STATUS_PENDING, as tested by HasOverlappedIoCompleted.
 
 
 class _Overlapped(ctypes.Structure):
@@ -37,11 +40,17 @@ class _ReadOplock(ctypes.Structure):
 
     @property
     def intact(self):
-        return self.io.internal == _PENDING
+        # An IOCP-only status block may still say PENDING until the collector
+        # dequeues the break. The dedicated kernel event becomes signaled at I/O
+        # completion. Hold the lock so its handle cannot be closed and recycled.
+        with self.owner.lock:
+            return self.handle is not None and self.owner.wait(self.io.event, 0) == 258
 
 
 class _WindowsReadCache:
-    def __init__(self):
+    """One completion packet per broken lease, even while thousands remain quiet."""
+
+    def __init__(self, *, individual_files=False):
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 
         def bind(name, result, *arguments):
@@ -55,124 +64,128 @@ class _WindowsReadCache:
         self.control = bind("DeviceIoControl", w.BOOL, w.HANDLE, w.DWORD, w.LPVOID,
                             w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.LPVOID)
         self.release = bind("CloseHandle", w.BOOL, w.HANDLE)
-        self.reset = bind("ResetEvent", w.BOOL, w.HANDLE)
-        self.signal = bind("SetEvent", w.BOOL, w.HANDLE)
+        self.create_event = bind("CreateEventW", w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR)
         self.wait = bind("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
         self.notify = bind("FindFirstChangeNotificationW", w.HANDLE, w.LPCWSTR, w.BOOL, w.DWORD)
         self.close_notify = bind("FindCloseChangeNotification", w.BOOL, w.HANDLE)
-        self.notification = None
-        create_event = bind("CreateEventW", w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR)
-        self.event = create_event(None, True, False, None)
-        if not self.event:
+        self.attach = bind("CreateIoCompletionPort", w.HANDLE, w.HANDLE, w.HANDLE,
+                           ctypes.c_size_t, w.DWORD)
+        self.receive = bind("GetQueuedCompletionStatus", w.BOOL, w.HANDLE, ctypes.POINTER(w.DWORD),
+                            ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(w.LPVOID), w.DWORD)
+        self.wake = bind("PostQueuedCompletionStatus", w.BOOL, w.HANDLE, w.DWORD, ctypes.c_size_t, w.LPVOID)
+        self.port = self.attach(ctypes.c_void_p(-1), None, 0, 1)
+        if not self.port:
             raise ctypes.WinError(ctypes.get_last_error())
-        # Read + handle caching lets the filesystem request that we surrender
-        # an open handle when another program renames a directory or replaces a file.
-        self.request = _OplockRequest(1, ctypes.sizeof(_OplockRequest), 3, 1)
-        self.pending = []
+        self.request = _OplockRequest(1, ctypes.sizeof(_OplockRequest), 3, 1)  # read + handle caching
+        self.notification = None
+        self.pending = {}
+        self.granted = 0
         self.lock = threading.Lock()
-        self.capturing = True
-        self.closed = False
-        self.disabled = False
-        self.worker = threading.Thread(target=self._serve_breaks, name="obmanage-source-oplocks")
+        self.individual_files = individual_files
+        self.closed = self.disabled = False
+        self.worker = threading.Thread(target=self._serve_breaks, name="obmanage-oplocks", daemon=True)
         try:
             self.worker.start()
         except RuntimeError as exc:
-            self.release(self.event)
-            raise OSError("Cannot start directory change tracking") from exc
+            self.release(self.port)
+            raise OSError("Cannot start file change tracking") from exc
 
     def _serve_breaks(self):
+        size, key, address = w.DWORD(), ctypes.c_size_t(), w.LPVOID()
         while True:
-            # Submitting another overlapped request may reset the shared event.
-            # During capture also drain already-completed breaks on timeout.
-            status = self.wait(self.event, 50 if self.capturing else 0xFFFFFFFF)
+            # A cancelled request still supplies its OVERLAPPED address. Its
+            # buffers must stay alive until that completion packet is consumed.
+            ok = self.receive(self.port, ctypes.byref(size), ctypes.byref(key),
+                              ctypes.byref(address), 0xFFFFFFFF)
             with self.lock:
-                if self.closed:
-                    return
-                if status not in (0, 258):
-                    self.disabled = True
-                self.reset(self.event)
-                for handle, lease in self.pending:
-                    if lease.handle and not lease.intact:
-                        if lease.output.flags & 1:  # REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED
-                            self.disabled = True
-                        self.release(handle)
-                        lease.handle = None
-                if self.disabled:
-                    # An ancestor rename can involve every open descendant.
-                    # Hand them all back, then use live scans for the rest of this run.
-                    self._release_all()
+                lease = self.pending.pop(address.value, None)
+                if lease is not None:
+                    self._release_lease(lease)
+                    self.release(lease.io.event)
+                    if not self.individual_files and lease.output.flags & 1:
+                        self._disable_locked()
+                elif not ok:
+                    self._disable_locked()
+                if self.closed and not self.pending:
                     return
 
-    def seal(self):
-        with self.lock:
-            self.capturing = False
-            self.signal(self.event)
+    def _release_lease(self, lease):
+        if lease.handle is not None:
+            self.release(lease.handle)
+            lease.handle = None
 
-    def _release_all(self):
-        for handle, lease in self.pending:
-            if lease.handle:
-                self.release(handle)
-                lease.handle = None
+    def _disable_locked(self):
+        self.disabled = True
+        for lease in self.pending.values():
+            self._release_lease(lease)
         if self.notification is not None:
             self.close_notify(self.notification)
             self.notification = None
 
+    def disable(self):
+        """Surrender the device on a removal request. Future reads fall back immediately."""
+        with self.lock:
+            self._disable_locked()
+
     def watch_tree(self, root):
-        # exFAT can change just the creation timestamp without breaking either
-        # read lease. Watch that filter and directory renames from before enumeration.
         handle = self.notify(native(root), True, 0x40 | 0x02)
         if handle == ctypes.c_void_p(-1).value:
-            self.disabled = True
+            self.disable()
         else:
             self.notification = handle
 
     def tree_intact(self):
         with self.lock:
             return (not self.disabled and self.notification is not None
-                    and self.wait(self.notification, 0) == 258)  # WAIT_TIMEOUT
+                    and self.wait(self.notification, 0) == 258)
 
     def watch(self, path):
-        if self.disabled or len(self.pending) >= _HANDLE_LIMIT:
+        if self.disabled:
             return None
-        # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
-        # OVERLAPPED | BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+        # FILE_READ_ATTRIBUTES, share read/write/delete. Never follow a reparse point.
         handle = self.create(native(path), 0x80, 7, None, 3, 0x42200000, None)
         if handle == ctypes.c_void_p(-1).value:
             return None
-        lock = _ReadOplock()
-        lock.io.event = self.event
-        size = ctypes.sizeof(self.request)
-        done = self.control(handle, 0x90240, ctypes.byref(self.request), size,
-                            ctypes.byref(lock.output), ctypes.sizeof(_OplockReply), None,
-                            ctypes.byref(lock.io))  # FSCTL_REQUEST_OPLOCK
-        if done or ctypes.get_last_error() != 997:  # Only ERROR_IO_PENDING grants a lease.
-            self.release(handle)
-            return None
+        lease = _ReadOplock()
+        lease.owner, lease.handle = self, handle
         with self.lock:
-            lock.handle = handle
-            self.pending.append((handle, lock))
-            if self.disabled:
-                self.release(handle)
-                lock.handle = None
-        return lock
+            if (self.disabled or len(self.pending) >= _HANDLE_LIMIT
+                    or not self.attach(handle, self.port, 0, 0)):
+                self._release_lease(lease)
+                return None
+            lease.io.event = self.create_event(None, True, False, None)
+            if not lease.io.event:
+                self._release_lease(lease)
+                return None
+            done = self.control(handle, 0x90240, ctypes.byref(self.request), ctypes.sizeof(self.request),
+                                ctypes.byref(lease.output), ctypes.sizeof(lease.output), None,
+                                ctypes.byref(lease.io))
+            if not done and ctypes.get_last_error() != 997:
+                self._release_lease(lease)
+                self.release(lease.io.event)
+                return None
+            self.pending[ctypes.addressof(lease.io)] = lease
+            if done:  # Only a pending grant protects the read.
+                self._release_lease(lease)
+                return None
+            self.granted += 1
+            return lease
+
+    def discard(self, lease):
+        if lease is not None:
+            with self.lock:
+                self._release_lease(lease)
 
     def close(self):
-        # Closing the last handle releases its oplock. Keep every OVERLAPPED and
-        # output buffer alive until completion, including on device removal.
-        count("source_read_cache_handles", len(self.pending))
         with self.lock:
+            if self.closed:
+                return
             self.closed = True
-            self.signal(self.event)
+            self._disable_locked()
+            self.wake(self.port, 0, 0, None)
         self.worker.join()
-        self._release_all()
-        remaining = [lock for _, lock in self.pending if lock.intact]
-        while remaining:
-            self.reset(self.event)
-            remaining = [lock for lock in remaining if lock.intact]
-            if remaining:
-                self.wait(self.event, 0xFFFFFFFF)
-        self.pending.clear()
-        self.release(self.event)
+        count("source_read_cache_handles", self.granted)
+        self.release(self.port)
 
 
 class SourceRecheck:
@@ -183,6 +196,7 @@ class SourceRecheck:
         self.skipped = skipped
         self.directories = {}
         self.files = {}
+        self.content_leases = None
 
     @classmethod
     def for_plan(cls, plan):
@@ -208,15 +222,14 @@ class SourceRecheck:
 
     def watch_file(self, relative, path):
         if relative in self.skipped:
-            self.files[relative] = self.cache.watch(path)
+            saved = self.content_leases
+            self.files[relative] = (saved.leases[relative] if saved and saved.intact(relative)
+                                    else self.cache.watch(path))
 
     def dirty_directories(self):
         if not self.cache.tree_intact():
             return {""}
         return {name for name, lock in self.directories.items() if lock is None or not lock.intact}
-
-    def seal(self):
-        self.cache.seal()
 
     def files_to_check(self, entries):
         for name, state in entries.items():
@@ -238,7 +251,7 @@ class FileContentLeases:
                 or root.startswith("\\\\") or names is not None and not names):
             return None
         try:
-            return cls(_WindowsReadCache(), names)
+            return cls(_WindowsReadCache(individual_files=True), names)
         except OSError:
             return None
 
@@ -254,20 +267,164 @@ class FileContentLeases:
     def __init__(self, cache, names):
         self.cache, self.names = cache, names
         self.leases = {}
+        self.digests = {}
+        self.removal = None
+        self.journal = None
+        self.read_workers = 1
+
+    @classmethod
+    def for_session(cls, root, volume):
+        if not volume.lower().endswith((":exfat", ":ntfs")):
+            return None
+        observer = cls.for_volume(root, volume)
+        if observer is not None:
+            try:
+                observer.removal = _VolumeRemoval(volume, observer.cache)
+                observer.read_workers = 1 if observer.removal.seek_penalty else 4
+            except OSError:
+                observer.close()
+                return None
+        return observer
 
     def watch_directory(self, relative, path):
         return True  # The target namespace is always walked in full at each barrier.
 
     def watch_file(self, relative, path):
-        if self.names is None or relative in self.names:
-            self.leases[relative] = self.cache.watch(path)
+        if self.cache.disabled or (self.names is not None and relative not in self.names):
+            return None
+        if self.intact(relative):
+            return self.leases[relative]
+        self.digests.pop(relative, None)
+        self.leases[relative] = self.cache.watch(path)
+        return self.leases[relative]
 
     def intact(self, relative):
         lease = self.leases.get(relative)
         return not self.cache.disabled and lease is not None and lease.intact
 
-    def seal(self):
-        self.cache.seal()
+    def evidence(self, relative, state):
+        known = self.digests.get(relative)
+        if known is not None and known[0] == state and self.intact(relative):
+            return known[1]
+        return None
+
+    def digest(self, relative, state):
+        proof = self.evidence(relative, state)
+        return proof.digest if proof is not None else None
+
+    def remember(self, relative, state, digest, grant, version=None):
+        if grant is not None and self.leases.get(relative) is grant and self.intact(relative):
+            self.digests[relative] = state, FileEvidence(version, digest)
+
+    def prune(self, entries):
+        # If the tree exceeds the handle budget, protect the bytes that would
+        # cost most to reread. Uncovered files keep the usual hash checks.
+        files = [name for name, state in entries.items() if state["kind"] == "file"]
+        self.names = (set(heapq.nlargest(_HANDLE_LIMIT, files, key=lambda name: entries[name]["size"]))
+                      if len(files) > _HANDLE_LIMIT else None)
+        keep = entries if self.names is None else self.names
+        for name in self.leases.keys() - keep:
+            self.cache.discard(self.leases.pop(name))
+            self.digests.pop(name, None)
 
     def close(self):
+        if self.removal is not None:
+            self.removal.close()
+            self.removal = None
         self.cache.close()
+        self.digests.clear()
+        self.leases.clear()
+
+
+class MirrorContentCache:
+    """In-process byte evidence for the current roots and mirror profile, independent of write plans."""
+
+    def __init__(self):
+        self._observers = {}
+        weakref.finalize(self, self._close_observers, self._observers)
+
+    @staticmethod
+    def _close_observers(observers):
+        while observers:
+            _, observer = observers.popitem()
+            observer.close()
+
+    def close(self):
+        """Release any media being observed between desktop tasks."""
+        self._close_observers(self._observers)
+
+    def bind(self, context, temporary, inventories, *, deep):
+        bound = context["content_observers"] = {}
+        wanted = {
+            (context[side], context[side + "_volume"], identity(context[side + "_root"]), context["mode"]): side
+            for side, entries in zip(("source", "target"), inventories) if context[side + "_root"] is not None
+            and (not context[side + "_volume"].lower().endswith(":ntfs") or len(entries) >= 1024)
+        }
+        for key, observer in list(self._observers.items()):
+            if key not in wanted or observer.cache.disabled:
+                self._observers.pop(key).close()
+        for key, side in wanted.items():
+            root, volume, _, _ = key
+            observer = self._observers.get(key)
+            if observer is None:
+                observer = FileContentLeases.for_session(root, volume)
+                if observer is not None:
+                    self._observers[key] = observer
+                else:
+                    observer = FileContentLeases.for_volume(root, volume)
+                    if observer is not None:
+                        temporary.callback(observer.close)
+            if observer is not None:
+                generation = journal_generation(root) if volume.lower().endswith(":ntfs") else None
+                if deep or generation != observer.journal:
+                    observer.digests.clear()
+                observer.journal = generation
+                bound[side] = observer
+
+
+class _VolumeRemoval:
+    """Release all cached file handles when Windows asks to eject this volume."""
+
+    def __init__(self, volume, cache):
+        class FilterTarget(ctypes.Union):
+            _fields_ = (("handle", w.HANDLE), ("instance_id", w.WCHAR * 200))
+
+        class NotifyFilter(ctypes.Structure):
+            _fields_ = (("size", w.DWORD), ("flags", w.DWORD), ("kind", w.DWORD),
+                        ("reserved", w.DWORD), ("target", FilterTarget))
+
+        callback_type = ctypes.WINFUNCTYPE(w.DWORD, w.HANDLE, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD)
+        cfg = ctypes.WinDLL("cfgmgr32")
+        register = cfg.CM_Register_Notification
+        register.argtypes = ctypes.POINTER(NotifyFilter), w.LPVOID, callback_type, ctypes.POINTER(w.HANDLE)
+        register.restype = w.DWORD
+        self.unregister = cfg.CM_Unregister_Notification
+        self.unregister.argtypes, self.unregister.restype = (w.HANDLE,), w.DWORD
+
+        def notify(_registration, _context, action, _data, _size):
+            if action in (2, 4, 5):  # Query remove, removal pending or removal complete.
+                cache.disable()
+            return 0
+
+        self.callback = callback_type(notify)
+        self.registration = w.HANDLE()
+        device_path = volume[:volume.index("}") + 1]
+        handle = cache.create(device_path, 0, 7, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            query = ctypes.create_string_buffer(struct.pack("<III", 7, 0, 0))  # StorageDeviceSeekPenaltyProperty
+            reply, length = ctypes.create_string_buffer(12), w.DWORD()
+            self.seek_penalty = bool(
+                cache.control(handle, 0x2D1400, query, len(query), reply, len(reply), ctypes.byref(length), None)
+                and length.value >= 9 and reply.raw[8])
+            config = NotifyFilter()
+            config.size, config.kind, config.target.handle = ctypes.sizeof(config), 1, handle
+            error = register(ctypes.byref(config), None, self.callback, ctypes.byref(self.registration))
+            if error:
+                raise OSError(f"无法监听磁盘移除请求（CONFIGRET {error}）")
+        finally:
+            cache.release(handle)
+
+    def close(self):
+        self.unregister(self.registration)

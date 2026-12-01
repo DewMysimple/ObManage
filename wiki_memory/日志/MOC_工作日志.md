@@ -3,7 +3,7 @@ type: moc
 status: active
 kind: process
 importance: high
-updated: 2026-11-30
+updated: 2026-12-01
 topic: work-log-index
 source_logs: []
 supersedes: null
@@ -15,6 +15,7 @@ supersedes: null
 
 | 时间 | 类型 | 目标 | 状态 | 主题 | 日志 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-01 | maintenance | - | archived | mirror-session-content-reuse-performance | [小批量镜像同步读盘提速](./2026-12-01-小批量镜像同步读盘提速.md) |
 | 2026-11-30 | bug | - | archived | mirror-preview-byte-evidence-and-remaining-differences | [预览内容核验与同步后差异](./2026-11-30-预览内容核验与同步后差异.md) |
 | 2026-11-30 | test | - | archived | realtime-preview-removable-drive-verification | [移动硬盘恢复后的镜像实盘复测](./2026-11-30-移动硬盘恢复后的镜像实盘复测.md) |
 | 2026-11-30 | feature | - | archived | create-vault-workbench | [新建仓库工作台](./2026-11-30-新建仓库工作台.md) |

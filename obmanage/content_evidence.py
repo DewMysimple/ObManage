@@ -66,21 +66,36 @@ def _ntfs_version(handle, inode):
     return None
 
 
-def open_reviewed_file(path):
-    """Exclude concurrent writers during the observation; permit the mirror's atomic rename."""
+def journal_generation(root):
+    handle = _open(native(root), 0x80, 7, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        return _journal_id(handle)
+    finally:
+        _close(handle)
+
+
+def _reviewed_fd(path, sequential=False):
     path = native(path)
-    if os.name != "nt":
-        return open(path, "rb")
-    handle = _open(path, 0x80000000, 1 | 4, None, 3, 0x00200000, None)
+    flags = 0x00200000 | (0x08000000 if sequential else 0)  # OPEN_REPARSE_POINT, SEQUENTIAL_SCAN
+    handle = _open(path, 0x81, 1 | 4, None, 3, flags, None)  # READ_DATA and READ_ATTRIBUTES
     if handle == ctypes.c_void_p(-1).value:
         error = ctypes.WinError(ctypes.get_last_error())
         error.filename = path
         raise error
     try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
         _close(handle)
         raise
+
+
+def open_reviewed_file(path, *, sequential=False):
+    """Exclude concurrent writers during the observation; permit the mirror's atomic rename."""
+    if os.name != "nt":
+        return open(native(path), "rb")
+    fd = _reviewed_fd(path, sequential)
     try:
         return os.fdopen(fd, "rb")
     except BaseException:
@@ -97,17 +112,20 @@ def file_version(path, state, volume):
     if not volume.lower().startswith("\\\\?\\volume{") or not volume.lower().endswith(":ntfs"):
         return None
     try:
-        with open_reviewed_file(path) as stream:
-            observed = os.fstat(stream.fileno())
+        fd = _reviewed_fd(path)
+        try:
+            observed = os.fstat(fd)
             if ((observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns)
                     != (state["device"], state["inode"], state["size"], state["mtime_ns"])):
                 return None
-            return _ntfs_version(msvcrt.get_osfhandle(stream.fileno()), observed.st_ino)
+            return _ntfs_version(msvcrt.get_osfhandle(fd), observed.st_ino)
+        finally:
+            os.close(fd)
     except OSError:
         return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FileEvidence:
     version: str | int | None
     digest: str

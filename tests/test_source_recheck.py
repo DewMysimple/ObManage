@@ -12,6 +12,25 @@ from obmanage.source_recheck import SourceRecheck, _WindowsReadCache
 from obmanage.sync_workflow import SyncIntent, SyncRequest, run_sync
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows overlapped I/O")
+def test_break_is_visible_while_completion_collector_is_delayed(tmp_path, monkeypatch):
+    release = Event()
+    collect = _WindowsReadCache._serve_breaks
+    def delayed(cache):
+        release.wait()
+        collect(cache)
+    monkeypatch.setattr(_WindowsReadCache, "_serve_breaks", delayed)
+    cache = _WindowsReadCache(individual_files=True)
+    try:
+        grant = cache.watch(str(tmp_path))
+        assert grant.intact
+        (tmp_path / "new").write_bytes(b"changed namespace")
+        assert not grant.intact
+    finally:
+        release.set()
+        cache.close()
+
+
 @pytest.fixture
 def reviewed(tmp_path, monkeypatch):
     if os.name != "nt":

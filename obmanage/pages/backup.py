@@ -508,6 +508,8 @@ class VaultBackupPage(FeaturePage):
     def _inputs_changed(self, *_: Any) -> None:
         if self._initializing:
             return
+        if not self._global_busy and not self._task_active:
+            self._engine.content_cache.close()
         if self._task_active and self._task_kind == "sync":
             self.cancel_requested.emit()
         self._invalidate_plan("仓库位置已改变，旧预览与确认已清除。")
@@ -759,6 +761,8 @@ class VaultBackupPage(FeaturePage):
             else:
                 self.set_status(f"备份未完整完成：{summary}。首个问题：{detail}", "error")
         self.message_logged.emit(self.status_label.text())
+        if result.timing_summary:
+            self.message_logged.emit(result.timing_summary)
         for detail in result.pending_details():
             self.message_logged.emit(f"待同步配置：{detail}")
         for entry in result.deletion_log(self._sync_request.target):

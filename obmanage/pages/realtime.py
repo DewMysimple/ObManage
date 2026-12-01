@@ -234,6 +234,7 @@ class RealtimePanel(QFrame):
         self._task_kind = "开启实时同步"
         self.status = "正在核对首次同步范围…"
         automatic = self.other_automatic()
+        engine = host._mirror_engine if self.page_key == "mirror" else owner._engine
         try:
             self.watch_root = identity(snapshot(source))
             self.watch = DirectoryWatch(source)
@@ -252,7 +253,7 @@ class RealtimePanel(QFrame):
                 nonlocal remaining
                 remaining = view
             token = enable_realtime(host.state_dir, source, target, self.mode, cancel, progress, confirm,
-                                    automatic=automatic, receipt=remember)
+                                    automatic=automatic, receipt=remember, content_cache=engine.content_cache)
             return token, remaining
 
         host._start_feature_task(self, ConfirmableOperation(enable))

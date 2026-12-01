@@ -255,7 +255,9 @@ def test_changed_file_invalidates_opposite_direction_baseline(workstations, monk
 
     assert plan.can_execute, plan.errors
     assert plan.counts["update"] == 1
-    assert set(hashed) == {str(computer / "note.md"), str(portable / "note.md")}
+    # The changed endpoint retires the old pair. Its peer still has an independently
+    # verified file version, including when the old record came from the reverse task.
+    assert set(hashed) == {str(changed)}
     result = engine.execute(plan)
     assert result.status == "success", result.errors
     assert (computer / "note.md").read_bytes() == (portable / "note.md").read_bytes()

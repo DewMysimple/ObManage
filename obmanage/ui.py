@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from .engine import SYNC_MODE_MIRROR, SyncEngine
-from .models import PlanItem, Progress, SyncCancelled, SyncError, SyncPlan, SyncResult
+from .models import PlanItem, Progress, SyncCancelled, SyncError, SyncPlan, SyncResult, format_bytes
 from .paths import validate_state_separation
 from .scheduler import Scheduler
 from .settings import SettingsStore
@@ -144,15 +144,6 @@ def absolute_item_path(root: str, relative: str) -> str:
     if ntpath.splitdrive(root)[0]:
         return ntpath.normpath(ntpath.join(root, relative))
     return os.path.abspath(os.path.join(root, relative))
-
-
-def format_bytes(value: int | float) -> str:
-    amount = float(max(0, value))
-    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
-        if amount < 1024 or unit == "PB":
-            return f"{int(amount)} B" if unit == "B" else f"{amount:,.1f} {unit}"
-        amount /= 1024
-    return "0 B"
 
 
 def app_icon() -> QIcon:
@@ -1491,6 +1482,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def _paths_changed(self, *_: Any) -> None:
         # Programmatic path changes are subject to the same invalidation as typing.
+        if not self.busy:
+            self._mirror_engine.content_cache.close()
         if self._worker is not None and self._worker.request.intent is not SyncIntent.PREVIEW:
             self._cancel_event.set()
             self._dismiss_worker_confirmation()
@@ -2094,6 +2087,8 @@ class MainWindow(QMainWindow):
         if result.status != "cancelled":
             for error in result.errors:
                 self._log(error, level="error")
+        if result.timing_summary:
+            self._log(result.timing_summary)
         for detail in result.pending_details():
             self._log(f"待同步配置：{detail}", level="warning")
         for entry in result.deletion_log(request.target):
@@ -2342,6 +2337,8 @@ class MainWindow(QMainWindow):
         self._finish_exit()
 
     def _finish_exit(self) -> None:
+        self._mirror_engine.content_cache.close()
+        self.pages["backup"]._engine.content_cache.close()
         self.tray.hide()
         if self._log_dialog:
             self._log_dialog.hide()

@@ -101,12 +101,12 @@ def test_warm_scan_reuses_equality_and_compares_changed_files(collections, monke
     for root in (local, portable):
         vault(root, "A", {"same.mp4": b"video", "change.md": b"old"})
     assert engine.analyze(str(local), str(portable)).identical_count == 1
-    original = implementation._hash_pair
+    original = implementation._hash_side
     calls = []
     def counted(*args, **kwargs):
-        calls.append(args[6])
+        calls.append((args[0], args[-1]))
         return original(*args, **kwargs)
-    monkeypatch.setattr(implementation, "_hash_pair", counted)
+    monkeypatch.setattr(implementation, "_hash_side", counted)
     assert engine.analyze(str(local), str(portable)).identical_count == 1
     assert calls == []
     path = local / "A/change.md"
@@ -114,12 +114,12 @@ def test_warm_scan_reuses_equality_and_compares_changed_files(collections, monke
     stamp = path.stat()
     os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
     analysis = engine.analyze(str(local), str(portable))
-    assert calls == ["change.md"]  # mismatch is not hashed again for reverse
+    assert calls == [("source", "change.md")]
     assert analysis.pairs[0].local_plan.counts["update"] == 1
     assert analysis.pairs[0].portable_plan.counts["update"] == 1
     calls.clear()
     engine.analyze(str(local), str(portable), deep=True)
-    assert sorted(calls) == ["change.md", "same.mp4"]
+    assert sorted(calls) == [(side, name) for side in ("source", "target") for name in ("change.md", "same.mp4")]
 
 
 def test_relative_paths_pair_duplicate_names_and_missing_vaults(collections):

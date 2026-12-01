@@ -154,6 +154,163 @@ def test_legacy_equivalence_record_cannot_hide_wrong_bytes(tmp_path):
     assert run_sync(engine, request, Event(), None).counts["update"] == 1
 
 
+@pytest.fixture
+def tracked_disk(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows file oplocks")
+    from obmanage import paths
+    original = paths.volume_identity
+    disk = tmp_path / "disk"
+    def volume(path):
+        value = original(path)
+        return value.rsplit(":", 1)[0] + ":exfat" if Path(path) == disk else value
+    monkeypatch.setattr(paths, "volume_identity", volume)
+    hashed = []
+    original_hash = mirror._hash_file
+    def record(path, *args, **kwargs):
+        hashed.append(Path(paths.canonical(path)))
+        return original_hash(path, *args, **kwargs)
+    monkeypatch.setattr(mirror, "_hash_file", record)
+    return disk, hashed
+
+
+@pytest.mark.parametrize("mode", ["mirror", "no_video"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_continuous_disk_observation_serves_preview_sync_and_next_preview(tmp_path, tracked_disk, mode, reverse):
+    disk, hashed = tracked_disk
+    engine, request, src, dst = endpoints(tmp_path, mode, reverse)
+    for root in (src, dst):
+        (root / "stable").write_bytes(b"unchanged")
+        (root / "video.mp4").write_bytes(b"video")
+    (src / "add").write_bytes(b"new")
+    (dst / "extra").write_bytes(b"remove")
+    try:
+        plan = run_sync(engine, request, Event(), None)
+        assert plan.can_execute and disk / "stable" in hashed
+        hashed.clear()
+        result = run_sync(engine, replace(request, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None)
+        assert result.status == "success" and result.copied_files == result.deleted_files == 1, result.errors
+        assert all(p.name not in ("stable", "video.mp4") for p in hashed)
+        assert dst / "extra" in hashed  # Fresh bytes at the destructive operation.
+        assert (dst / "add").read_bytes() == b"new" and not (dst / "extra").exists()
+        hashed.clear()
+        after = run_sync(engine, replace(request, source=str(dst), target=str(src)), Event(), None)
+        assert after.can_execute and not after.has_changes and not hashed
+        deep = run_sync(engine, replace(request, deep=True), Event(), None)
+        assert deep.can_execute
+        assert {p.name for p in hashed if p.parent == disk} == (
+            {"stable", "add", "video.mp4"} if mode == "mirror" else {"stable", "add"})
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("mode", ["mirror", "no_video"])
+def test_realtime_reuses_page_reads_and_confirms_its_own_plan(tmp_path, tracked_disk, mode):
+    from obmanage.realtime import enable_realtime
+
+    disk, hashed = tracked_disk
+    engine, request, src, dst = endpoints(tmp_path, mode)
+    for root in (src, dst):
+        (root / "stable.md").write_bytes(b"same")
+    (src / "new.md").write_bytes(b"new")
+    try:
+        preview = run_sync(engine, request, Event(), None)
+        assert engine.prepared(preview) and disk / "stable.md" in hashed
+        hashed.clear()
+        confirmed = []
+        def approve(plan):
+            assert plan is not preview and not engine.prepared(plan)
+            confirmed.append(plan.counts["add"])
+            return True
+
+        token = enable_realtime(engine.state_dir, str(src), str(dst), mode, Event(), None, approve,
+                                content_cache=engine.content_cache)
+        assert token and confirmed == [1] and (dst / "new.md").read_bytes() == b"new"
+        assert disk / "stable.md" not in hashed and engine.prepared(preview)
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("change", ["write", "replace", "move_parent", "mapped_write"])
+def test_one_external_edit_invalidates_only_its_file_or_moved_subtree(tmp_path, tracked_disk, change):
+    import mmap
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    for root in (src, dst):
+        (root / "folder").mkdir()
+        (root / "folder" / "edit").write_bytes(b"good")
+        (root / "quiet").write_bytes(b"same")
+    try:
+        plan = run_sync(engine, req, Event(), None)
+        assert plan.can_execute
+        p = disk / "folder" / "edit"
+        if change == "move_parent":
+            p.parent.rename(disk / "renamed")
+            p.parent.mkdir()
+            p.write_bytes(b"edit")
+        elif change == "replace":
+            temp = disk / "replacement"
+            temp.write_bytes(b"edit")
+            os.replace(temp, p)
+        elif change == "mapped_write":
+            before = p.stat()
+            with p.open("r+b") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE) as mapping:
+                mapping[:] = b"edit"
+            os.utime(p, ns=(before.st_atime_ns, before.st_mtime_ns))
+        else:
+            edit_preserving_times(p, b"edit")
+        hashed.clear()
+        again = run_sync(engine, req, Event(), None)
+        assert again.can_execute and again.counts["update"] == 1, again.errors
+        assert p in hashed and disk / "quiet" not in hashed
+        assert again.context["target_proofs"][os.path.normcase("folder/edit")].digest == hashlib.sha256(b"edit").hexdigest()
+    finally:
+        engine.content_cache.close()
+
+
+def test_eject_releases_leases_and_stale_plan_rereads_bytes(tmp_path, tracked_disk):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    for root in (src, dst):
+        (root / "keep").write_bytes(b"same")
+    (dst / "old").write_bytes(b"stay")
+    try:
+        plan = run_sync(engine, req, Event(), None)
+        observer = plan.context["content_observers"]["target"]
+        assert observer.intact("keep") and observer.removal is not None
+        observer.removal.callback(None, None, 2, None, 0)
+        assert observer.cache.disabled and not observer.intact("keep")
+        edit_preserving_times(disk / "keep", b"edit")
+        hashed.clear()
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None)
+        assert result.status == "failed" and result.preflight_failed
+        assert disk / "keep" in hashed and (disk / "old").read_bytes() == b"stay"
+        assert result.remaining_plan.counts["update"] == 1
+    finally:
+        engine.content_cache.close()
+
+
+def test_handle_budget_protects_largest_files_and_rechecks_others(tmp_path, tracked_disk, monkeypatch):
+    import obmanage.source_recheck as tracking
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    monkeypatch.setattr(tracking, "_HANDLE_LIMIT", 1)
+    for root in (src, dst):
+        (root / "a").write_bytes(b"x")
+        (root / "z").write_bytes(b"large" * 1024)
+    try:
+        assert run_sync(engine, req, Event(), None).can_execute
+        hashed.clear()
+        second = run_sync(engine, req, Event(), None)
+        assert second.counts["skip"] == 2 and hashed == [disk / "a"]
+        engine.content_cache.close()
+        hashed.clear()
+        third = run_sync(engine, req, Event(), None)
+        assert third.counts["skip"] == 2 and set(hashed) == {disk / "a", disk / "z"}
+    finally:
+        engine.content_cache.close()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows case-only rename")
 def test_edit_after_rename_digest_cannot_be_cached_as_equal(tmp_path, monkeypatch):
     engine, request, src, dst = endpoints(tmp_path)
@@ -317,3 +474,74 @@ def test_ntfs_journal_detects_even_a_restored_native_change_time(tmp_path):
     assert (after.changed, after.written) == (before.changed, before.written)
     assert snapshot(path) == original.context["target_entries"]["note"]
     assert run_sync(engine, request, Event(), None).counts["update"] == 1
+
+
+def test_large_tree_reuses_ntfs_versions_and_resamples_only_edited_files(tmp_path, tracked_disk, monkeypatch):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    for i in range(1024):
+        for root in (src, dst):
+            (root / f"{i:04}.md").write_bytes(b"same")
+    try:
+        assert run_sync(engine, req, Event(), None).counts["skip"] == 1024
+        versions = []
+        original = mirror.file_version
+        def record(path, state, volume):
+            if volume.lower().endswith(":ntfs"):
+                versions.append(Path(path).name)
+            return original(path, state, volume)
+        monkeypatch.setattr(mirror, "file_version", record)
+        hashed.clear()
+        warm = run_sync(engine, req, Event(), None)
+        assert warm.counts["skip"] == 1024 and not versions and not hashed
+        edit_preserving_times(src / "0010.md", b"edit")
+        edit_preserving_times(disk / "0020.md", b"edit")
+        changed = run_sync(engine, req, Event(), None)
+        assert changed.counts["update"] == 2
+        assert set(versions) == {"0010.md"}
+        assert set(hashed) == {src / "0010.md", disk / "0020.md"}
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=changed), Event(), None)
+        assert result.status == "success" and result.copied_files == 2
+        assert (dst / "0010.md").read_bytes() == b"edit" and (dst / "0020.md").read_bytes() == b"same"
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("cancel_read", [False, True])
+def test_parallel_preview_reopens_broken_grant_and_joins_workers(tmp_path, tracked_disk, monkeypatch, cancel_read):
+    import threading
+    from obmanage.models import SyncCancelled
+    disk, _ = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path, "no_video")
+    for root in (src, dst):
+        for i in range(80):
+            (root / f"{i:02}.md").write_bytes(b"same")
+        (root / "ignored.mp4").write_bytes(b"video")
+    original = mirror._hash_file
+    stop = Event()
+    changed = False
+    def change(path, *args, **kwargs):
+        nonlocal changed
+        assert Path(path).suffix != ".mp4"
+        value = original(path, *args, **kwargs)
+        if Path(path) == disk / "01.md" and not changed:
+            assert threading.current_thread().name.startswith("obmanage-preview-read")
+            changed = True
+            if cancel_read:
+                stop.set()
+            else:
+                edit_preserving_times(disk / "01.md", b"edit")
+        return value
+    monkeypatch.setattr(mirror, "_hash_file", change)
+    try:
+        if cancel_read:
+            with pytest.raises(SyncCancelled):
+                run_sync(engine, req, stop, None)
+        else:
+            plan = run_sync(engine, replace(req, deep=True), stop, None)
+            assert plan.can_execute and plan.counts["update"] == 1 and plan.counts["skip"] == 79, plan.errors
+        assert changed
+        assert not any(t.name.startswith("obmanage-preview-read") for t in threading.enumerate())
+        assert (src / "01.md").read_bytes() == b"same"
+    finally:
+        engine.content_cache.close()

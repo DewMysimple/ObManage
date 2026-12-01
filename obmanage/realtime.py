@@ -83,12 +83,13 @@ def _require_disjoint(source, target, automatic):
             raise SyncError("自动同步的读写范围重叠，请暂停其中一项。")
 
 
-def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, *, automatic=(), receipt=None):
+def enable_realtime(state_dir, source, target, mode, cancel, progress, confirm, *, automatic=(), receipt=None,
+                    content_cache=None):
     """Confirm the initial differences, then seed a private checkpoint from verified bytes."""
     validate_state_separation(state_dir, (source, target))
     _require_disjoint(source, target, automatic)
     require_recovery_clear(state_dir)
-    engine = SyncEngine(state_dir)
+    engine = SyncEngine(state_dir, content_cache=content_cache)
     plan = engine.analyze(source, target, mode=mode, for_review=True, collect_agreement=True,
                           cancel=cancel, progress=progress)
     if not plan.can_select_vaults:

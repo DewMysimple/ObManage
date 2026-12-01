@@ -9,6 +9,15 @@ from typing import Any
 from .vault_scope import VaultLayout, VaultScope
 
 
+def format_bytes(value: int | float) -> str:
+    amount = float(max(0, value))
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if amount < 1024 or unit == "PB":
+            return f"{int(amount)} B" if unit == "B" else f"{amount:,.1f} {unit}"
+        amount /= 1024
+    return "0 B"
+
+
 class SyncError(Exception):
     """A synchronization operation could not safely continue."""
 
@@ -127,6 +136,7 @@ class SyncResult:
     preview_error: str = ""
     selected_vaults: frozenset[str] | None = None
     deleted_paths: list[str] = field(default_factory=list, repr=False)
+    timing_summary: str = ""
 
     def deletion_log(self, target):
         for index in range(0, len(self.deleted_paths), 24):
