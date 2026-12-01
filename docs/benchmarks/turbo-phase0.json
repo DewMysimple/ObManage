@@ -1,0 +1,2431 @@
+{
+  "engine_commit": "dce94576b93a4ed3b3bb43f21191e89e4f2d4981",
+  "date": "2026-12-01",
+  "environment": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.2",
+    "cpu": "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+    "os_cache": "uncontrolled",
+    "nvme": {
+      "filesystem": "NTFS",
+      "drive_type": "fixed",
+      "physical_bus": "NVMe",
+      "allocation_unit_bytes": 4096,
+      "media_type": "SSD"
+    },
+    "usb": {
+      "filesystem": "exFAT",
+      "drive_type": "fixed",
+      "physical_bus": "USB",
+      "allocation_unit_bytes": 262144,
+      "media_type": "Unspecified"
+    }
+  },
+  "elapsed_percentiles": "median and nearest-rank p95; 10 uninstrumented samples per scenario",
+  "mirror": [
+    {
+      "source": "nvme",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 1000,
+        "directories": 28,
+        "bytes": 256000
+      },
+      "scan_ms": {
+        "first": [
+          1510.4443,
+          385.9474,
+          392.3908,
+          375.097,
+          382.0205,
+          385.3199,
+          379.9933,
+          377.0397,
+          383.4565,
+          382.3094
+        ],
+        "warm": [
+          46.5573,
+          47.5459,
+          45.6093,
+          45.1857,
+          45.1712,
+          45.5916,
+          48.7178,
+          44.9121,
+          45.5557,
+          45.2563
+        ],
+        "single_same_mtime": [
+          48.2122,
+          48.3948,
+          47.7833,
+          47.3104,
+          48.2087,
+          49.7536,
+          49.1912,
+          47.7465,
+          47.529,
+          47.9683
+        ],
+        "batch": [
+          269.3947,
+          118.1294,
+          116.719,
+          113.7539,
+          117.8573,
+          132.9753,
+          116.1515,
+          123.098,
+          133.1958,
+          125.4062
+        ],
+        "rename": [
+          48.9179,
+          47.3713,
+          48.3813,
+          48.5699,
+          48.0566,
+          48.4688,
+          50.8961,
+          51.0644,
+          50.5164,
+          49.5006
+        ],
+        "delete": [
+          48.0678,
+          49.8559,
+          47.415,
+          52.3108,
+          48.4839,
+          48.7314,
+          47.8448,
+          48.0867,
+          48.1542,
+          47.8641
+        ],
+        "deep": [
+          385.6994,
+          389.3691,
+          390.6188,
+          389.8179,
+          386.6412,
+          389.4304,
+          395.537,
+          384.2548,
+          387.3457,
+          387.6083
+        ],
+        "cold_start": [
+          135.5136,
+          137.3579,
+          136.6841,
+          135.9043,
+          136.2003,
+          136.3701,
+          133.6585,
+          135.4897,
+          137.015,
+          135.4497
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          1663.2186,
+          535.4165,
+          592.7763,
+          527.464,
+          554.5994,
+          560.5429,
+          528.9688,
+          535.9531,
+          544.0859,
+          543.2905
+        ],
+        "cold_start": [
+          299.5656,
+          301.3655,
+          286.324,
+          294.3118,
+          286.9799,
+          287.2404,
+          344.2152,
+          284.9594,
+          290.4363,
+          285.4189
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 58,
+          "metadata_queries": 11874,
+          "hash_files": 2000,
+          "hash_bytes": 512000,
+          "sqlite_commits": 1001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 256000,
+          "target_hash_bytes": 256000
+        },
+        "warm": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2594,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 1000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2605,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 3,
+          "baseline_hits": 999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2958,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 102,
+          "baseline_hits": 900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2605,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2593,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 116,
+          "metadata_queries": 14398,
+          "hash_files": 2000,
+          "hash_bytes": 512000,
+          "sqlite_commits": 1002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 256000,
+          "target_hash_bytes": 256000
+        },
+        "cold_start": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2594,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 1000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "usb",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 1000,
+        "directories": 28,
+        "bytes": 256000
+      },
+      "scan_ms": {
+        "first": [
+          1054.7338,
+          385.5713,
+          378.073,
+          376.3177,
+          377.4621,
+          381.9216,
+          377.7426,
+          375.2443,
+          376.4519,
+          375.4225
+        ],
+        "warm": [
+          59.3507,
+          57.8006,
+          58.0847,
+          58.4612,
+          58.0762,
+          59.5164,
+          58.7637,
+          57.6344,
+          57.8562,
+          56.9691
+        ],
+        "single_same_mtime": [
+          61.5012,
+          60.3686,
+          100.6168,
+          62.1528,
+          61.0546,
+          63.6414,
+          67.5674,
+          60.7579,
+          61.1064,
+          61.7817
+        ],
+        "batch": [
+          133.9234,
+          98.093,
+          90.9178,
+          92.2734,
+          94.7722,
+          91.7216,
+          95.4346,
+          90.2531,
+          90.5761,
+          107.5802
+        ],
+        "rename": [
+          61.486,
+          60.2589,
+          59.6703,
+          61.1186,
+          61.3311,
+          59.8818,
+          60.0199,
+          60.5744,
+          59.8969,
+          61.1494
+        ],
+        "delete": [
+          62.1019,
+          60.7244,
+          60.7279,
+          67.2048,
+          61.002,
+          59.8139,
+          59.308,
+          61.4666,
+          59.7433,
+          59.6732
+        ],
+        "deep": [
+          419.7645,
+          393.5616,
+          392.0285,
+          393.4331,
+          394.4015,
+          388.8002,
+          395.2385,
+          399.0644,
+          402.3095,
+          385.1579
+        ],
+        "cold_start": [
+          246.8587,
+          247.5197,
+          241.5488,
+          245.9102,
+          244.6066,
+          250.6127,
+          247.7818,
+          247.0924,
+          249.9578,
+          242.3801
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          1229.1299,
+          546.2253,
+          528.3026,
+          527.061,
+          536.4946,
+          541.1319,
+          521.0552,
+          517.5102,
+          523.247,
+          580.6326
+        ],
+        "cold_start": [
+          402.9783,
+          396.7088,
+          389.8548,
+          397.4294,
+          390.8531,
+          399.459,
+          423.2053,
+          393.269,
+          396.1234,
+          392.3228
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 58,
+          "metadata_queries": 9646,
+          "hash_files": 2000,
+          "hash_bytes": 512000,
+          "sqlite_commits": 1001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 256000,
+          "target_hash_bytes": 256000
+        },
+        "warm": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2526,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 1000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2535,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2922,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 101,
+          "baseline_hits": 900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2535,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 58,
+          "metadata_queries": 2525,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 116,
+          "metadata_queries": 12110,
+          "hash_files": 2000,
+          "hash_bytes": 512000,
+          "sqlite_commits": 1002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 256000,
+          "target_hash_bytes": 256000
+        },
+        "cold_start": {
+          "directory_enumerations": 58,
+          "metadata_queries": 6006,
+          "hash_files": 1000,
+          "hash_bytes": 256000,
+          "sqlite_commits": 1,
+          "baseline_hits": 0,
+          "source_hash_bytes": 256000,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "nvme",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 10000,
+        "directories": 208,
+        "bytes": 2560000
+      },
+      "scan_ms": {
+        "first": [
+          21813.7482,
+          4508.2112,
+          3826.5459,
+          3640.4496,
+          3826.7622,
+          3756.8297,
+          3702.6985,
+          3614.5577,
+          3624.1568,
+          3817.6433
+        ],
+        "warm": [
+          968.6965,
+          971.7907,
+          452.5022,
+          447.807,
+          439.0695,
+          439.9383,
+          442.682,
+          441.388,
+          428.4915,
+          435.445
+        ],
+        "single_same_mtime": [
+          1047.8168,
+          1192.016,
+          452.3597,
+          456.1925,
+          446.4738,
+          487.3497,
+          464.0131,
+          437.9412,
+          441.7216,
+          445.6455
+        ],
+        "batch": [
+          1870.0982,
+          860.8973,
+          504.1971,
+          589.9403,
+          518.6846,
+          524.9999,
+          506.887,
+          490.885,
+          500.9534,
+          528.2686
+        ],
+        "rename": [
+          1127.8735,
+          1083.5991,
+          457.9718,
+          456.1076,
+          460.556,
+          456.7347,
+          463.4873,
+          508.8682,
+          508.3108,
+          461.7608
+        ],
+        "delete": [
+          1072.9054,
+          1054.7643,
+          441.0434,
+          442.5262,
+          435.8965,
+          472.899,
+          458.1061,
+          450.3915,
+          440.4541,
+          444.6508
+        ],
+        "deep": [
+          7082.4435,
+          6219.3442,
+          3640.8623,
+          3946.2061,
+          3794.0143,
+          3939.9757,
+          3786.1469,
+          3774.5385,
+          3785.8873,
+          3770.5059
+        ],
+        "cold_start": [
+          1232.5814,
+          1327.2182,
+          1212.3456,
+          1314.3843,
+          1243.8482,
+          1230.35,
+          1310.551,
+          1258.0571,
+          1238.2206,
+          1280.5745
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          21973.654,
+          4663.6929,
+          3998.8532,
+          3782.0599,
+          3981.4516,
+          3912.4102,
+          3856.6548,
+          3768.9254,
+          3777.2274,
+          3973.0187
+        ],
+        "cold_start": [
+          1380.8701,
+          1485.4089,
+          1378.8577,
+          1469.7435,
+          1404.4696,
+          1385.5535,
+          1476.5447,
+          1423.9617,
+          1391.3835,
+          1440.8879
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 418,
+          "metadata_queries": 116634,
+          "hash_files": 20000,
+          "hash_bytes": 5120000,
+          "sqlite_commits": 10001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 2560000,
+          "target_hash_bytes": 2560000
+        },
+        "warm": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23834,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 10000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23845,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 3,
+          "baseline_hits": 9999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 418,
+          "metadata_queries": 24198,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 102,
+          "baseline_hits": 9900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23845,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 9999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23833,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 9999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 836,
+          "metadata_queries": 140398,
+          "hash_files": 20000,
+          "hash_bytes": 5120000,
+          "sqlite_commits": 10002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 2560000,
+          "target_hash_bytes": 2560000
+        },
+        "cold_start": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23834,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 10000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "usb",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 10000,
+        "directories": 208,
+        "bytes": 2560000
+      },
+      "scan_ms": {
+        "first": [
+          20127.6488,
+          3903.5278,
+          3918.8837,
+          3780.1221,
+          4008.4372,
+          4028.49,
+          3776.3668,
+          3813.7746,
+          3977.5399,
+          3953.3691
+        ],
+        "warm": [
+          570.1673,
+          581.199,
+          577.3996,
+          559.3926,
+          571.0306,
+          584.7617,
+          579.2551,
+          577.6441,
+          584.8976,
+          591.3073
+        ],
+        "single_same_mtime": [
+          580.3495,
+          588.5757,
+          578.1613,
+          564.2537,
+          580.7427,
+          630.5749,
+          572.7803,
+          575.369,
+          602.2357,
+          590.312
+        ],
+        "batch": [
+          745.0461,
+          616.0366,
+          601.328,
+          604.3304,
+          617.4593,
+          615.5606,
+          600.4756,
+          604.3193,
+          623.8618,
+          624.0527
+        ],
+        "rename": [
+          575.8904,
+          580.6664,
+          575.8219,
+          569.7969,
+          593.2305,
+          583.5426,
+          565.4245,
+          563.1925,
+          590.1536,
+          569.4994
+        ],
+        "delete": [
+          571.815,
+          567.2836,
+          575.5204,
+          563.1636,
+          572.6525,
+          567.4724,
+          564.595,
+          565.1428,
+          582.8186,
+          564.2636
+        ],
+        "deep": [
+          3955.448,
+          4042.9791,
+          4128.2077,
+          3976.8205,
+          4293.3955,
+          4034.3994,
+          4152.6219,
+          4107.283,
+          4336.8323,
+          4180.0464
+        ],
+        "cold_start": [
+          2500.2351,
+          2468.262,
+          2650.855,
+          2450.7575,
+          2622.1016,
+          2486.1283,
+          2455.4126,
+          2503.8323,
+          2457.6142,
+          2483.7757
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          20304.964,
+          4075.8105,
+          4072.6014,
+          3965.2827,
+          4173.4999,
+          4200.1459,
+          3938.1667,
+          3964.6222,
+          4146.0352,
+          4109.1809
+        ],
+        "cold_start": [
+          2674.831,
+          2628.2538,
+          2827.1264,
+          2621.4587,
+          2782.3485,
+          2640.9329,
+          2607.6514,
+          2673.0063,
+          2614.0169,
+          2651.1544
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 418,
+          "metadata_queries": 94606,
+          "hash_files": 20000,
+          "hash_bytes": 5120000,
+          "sqlite_commits": 10001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 2560000,
+          "target_hash_bytes": 2560000
+        },
+        "warm": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23406,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 10000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23415,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 9999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23802,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 101,
+          "baseline_hits": 9900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23415,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 9999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 418,
+          "metadata_queries": 23405,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 9999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 836,
+          "metadata_queries": 117950,
+          "hash_files": 20000,
+          "hash_bytes": 5120000,
+          "sqlite_commits": 10002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 2560000,
+          "target_hash_bytes": 2560000
+        },
+        "cold_start": {
+          "directory_enumerations": 418,
+          "metadata_queries": 58206,
+          "hash_files": 10000,
+          "hash_bytes": 2560000,
+          "sqlite_commits": 1,
+          "baseline_hits": 0,
+          "source_hash_bytes": 2560000,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "nvme",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 30000,
+        "directories": 608,
+        "bytes": 7680000
+      },
+      "scan_ms": {
+        "first": [
+          57346.9814,
+          11850.3168,
+          11589.1001,
+          12086.7573,
+          11574.2969,
+          13715.4678,
+          14535.6312,
+          11708.0539,
+          11809.4742,
+          11712.2448
+        ],
+        "warm": [
+          1454.2129,
+          1458.9545,
+          1431.3114,
+          1438.7839,
+          1405.9442,
+          1459.0482,
+          1481.4193,
+          1530.3557,
+          1456.6989,
+          1394.1215
+        ],
+        "single_same_mtime": [
+          1625.4817,
+          1422.3378,
+          1426.0719,
+          1459.4184,
+          1643.0623,
+          1610.626,
+          1602.5253,
+          1688.2574,
+          1442.7983,
+          1427.2329
+        ],
+        "batch": [
+          2154.3484,
+          1608.4104,
+          1553.1748,
+          1524.5044,
+          1500.085,
+          1511.2109,
+          1637.8484,
+          1984.2819,
+          1584.2401,
+          1516.1226
+        ],
+        "rename": [
+          1420.2947,
+          1417.8134,
+          1445.2525,
+          1462.311,
+          1431.502,
+          1480.9192,
+          1444.0074,
+          1477.5252,
+          1513.3508,
+          1472.6641
+        ],
+        "delete": [
+          1421.6732,
+          1415.1857,
+          1423.1535,
+          1453.8405,
+          1397.2517,
+          1444.3484,
+          1483.3611,
+          1541.1761,
+          1528.1978,
+          1481.5004
+        ],
+        "deep": [
+          11656.28,
+          11978.6724,
+          12221.6623,
+          12151.0117,
+          12091.1088,
+          17785.2496,
+          27216.1082,
+          11869.9771,
+          11878.6859,
+          11926.3495
+        ],
+        "cold_start": [
+          4112.6455,
+          4095.7171,
+          3779.9116,
+          3824.0392,
+          5331.9647,
+          5156.2343,
+          4249.3314,
+          3924.3412,
+          4008.0804,
+          3868.9739
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          57519.3184,
+          12016.9863,
+          11743.9425,
+          12245.4415,
+          11756.7323,
+          13911.6005,
+          14693.2991,
+          11869.5444,
+          11967.6215,
+          11895.7561
+        ],
+        "cold_start": [
+          4278.7806,
+          4265.7801,
+          3941.6874,
+          3979.0898,
+          5501.8103,
+          5317.2188,
+          4418.79,
+          4085.6357,
+          4162.9665,
+          4034.0586
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 349434,
+          "hash_files": 60000,
+          "hash_bytes": 15360000,
+          "sqlite_commits": 30001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 7680000,
+          "target_hash_bytes": 7680000
+        },
+        "warm": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 71034,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 30000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 71045,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 3,
+          "baseline_hits": 29999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 71398,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 102,
+          "baseline_hits": 29900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 71045,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 29999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 71033,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 29999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 2436,
+          "metadata_queries": 420398,
+          "hash_files": 60000,
+          "hash_bytes": 15360000,
+          "sqlite_commits": 30002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 7680000,
+          "target_hash_bytes": 7680000
+        },
+        "cold_start": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 71034,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 30000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "usb",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 30000,
+        "directories": 608,
+        "bytes": 7680000
+      },
+      "scan_ms": {
+        "first": [
+          77483.1997,
+          23011.838,
+          12085.5162,
+          15719.7388,
+          12754.2974,
+          12583.3128,
+          23823.1833,
+          13396.667,
+          11724.5557,
+          21231.4518
+        ],
+        "warm": [
+          4171.4239,
+          4137.876,
+          1763.4355,
+          1771.8086,
+          1791.8024,
+          1741.2744,
+          4266.5317,
+          1779.8221,
+          1777.3843,
+          3889.9932
+        ],
+        "single_same_mtime": [
+          4195.9774,
+          4290.1724,
+          1775.7838,
+          1788.3164,
+          1809.4777,
+          1757.2142,
+          4114.1577,
+          1794.2784,
+          1923.8596,
+          3830.0227
+        ],
+        "batch": [
+          4481.3903,
+          4183.0963,
+          1827.6232,
+          1851.8756,
+          1859.8796,
+          1784.1233,
+          4325.8051,
+          1921.8316,
+          1766.0989,
+          3812.4561
+        ],
+        "rename": [
+          4110.3269,
+          4146.9308,
+          1771.8169,
+          1796.4369,
+          1961.433,
+          1748.3648,
+          4327.7086,
+          1837.4256,
+          1705.4001,
+          3892.0868
+        ],
+        "delete": [
+          4368.5688,
+          4133.7348,
+          1783.6662,
+          1951.9371,
+          2324.274,
+          1814.2394,
+          4098.7933,
+          1791.7044,
+          1746.1634,
+          1705.3776
+        ],
+        "deep": [
+          28408.5646,
+          24775.3124,
+          25140.735,
+          13445.1717,
+          13133.451,
+          13884.7115,
+          27662.0527,
+          15771.2085,
+          12282.344,
+          12233.1288
+        ],
+        "cold_start": [
+          13746.0076,
+          8224.3809,
+          13950.4411,
+          8156.0958,
+          8281.3127,
+          14016.1768,
+          13744.9531,
+          7905.111,
+          7328.8266,
+          7680.5022
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          77648.7753,
+          23174.0209,
+          12257.8468,
+          15884.1045,
+          12911.7502,
+          12772.6741,
+          23992.933,
+          13548.1365,
+          11890.3786,
+          21390.755
+        ],
+        "cold_start": [
+          13919.5975,
+          8386.7779,
+          14108.248,
+          8316.1888,
+          8443.0998,
+          14179.9435,
+          13896.8694,
+          8071.4144,
+          7473.7499,
+          7835.1485
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 283412,
+          "hash_files": 60000,
+          "hash_bytes": 15360000,
+          "sqlite_commits": 30001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 7680000,
+          "target_hash_bytes": 7680000
+        },
+        "warm": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 69806,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 30000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 69815,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 29999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 70202,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 101,
+          "baseline_hits": 29900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 69815,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 29999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 69805,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 29999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 2436,
+          "metadata_queries": 353228,
+          "hash_files": 60000,
+          "hash_bytes": 15360000,
+          "sqlite_commits": 30002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 7680000,
+          "target_hash_bytes": 7680000
+        },
+        "cold_start": {
+          "directory_enumerations": 1218,
+          "metadata_queries": 174218,
+          "hash_files": 30000,
+          "hash_bytes": 7680000,
+          "sqlite_commits": 1,
+          "baseline_hits": 0,
+          "source_hash_bytes": 7680000,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "nvme",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 100000,
+        "directories": 2008,
+        "bytes": 25600000
+      },
+      "scan_ms": {
+        "first": [
+          204099.9202,
+          42416.8008,
+          43879.5003,
+          42678.7696,
+          44202.8471,
+          44070.7209,
+          54777.2431,
+          71851.7329,
+          71525.1791,
+          72215.8372
+        ],
+        "warm": [
+          14424.6272,
+          8453.9218,
+          9697.2135,
+          8382.2779,
+          8842.4193,
+          8852.3461,
+          17114.6522,
+          18099.7846,
+          17688.4536,
+          17641.2898
+        ],
+        "single_same_mtime": [
+          8855.8739,
+          8545.2695,
+          9515.2626,
+          11623.4792,
+          10383.3075,
+          19115.4799,
+          18158.581,
+          18034.0674,
+          18055.504,
+          17548.7504
+        ],
+        "batch": [
+          10561.747,
+          8266.3382,
+          9060.5858,
+          20374.0366,
+          8530.0257,
+          19752.7403,
+          18587.5339,
+          18306.3445,
+          17991.8645,
+          17925.2319
+        ],
+        "rename": [
+          18585.1994,
+          8418.3688,
+          8921.974,
+          19806.6872,
+          8349.777,
+          9153.4955,
+          18816.3777,
+          17947.601,
+          17453.7177,
+          17887.0044
+        ],
+        "delete": [
+          8746.991,
+          8411.8295,
+          8209.4906,
+          14877.3157,
+          13852.138,
+          8993.131,
+          18050.8343,
+          17938.3635,
+          17604.6484,
+          17660.6497
+        ],
+        "deep": [
+          70734.4322,
+          51018.0542,
+          46690.9732,
+          47468.4751,
+          61538.0244,
+          59134.7559,
+          91950.9593,
+          85797.7602,
+          87692.2538,
+          89839.8433
+        ],
+        "cold_start": [
+          11678.8188,
+          11672.0307,
+          11612.4294,
+          11797.4229,
+          16879.4424,
+          11287.2675,
+          20272.3654,
+          19944.4352,
+          20502.6681,
+          20731.8374
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          204245.3073,
+          42571.393,
+          44059.6457,
+          42845.5476,
+          44355.5102,
+          44229.6519,
+          54925.5015,
+          72000.4455,
+          71677.4048,
+          72363.6697
+        ],
+        "cold_start": [
+          11847.2266,
+          11827.5389,
+          11829.0916,
+          11963.7584,
+          17028.6167,
+          11439.6732,
+          20428.3801,
+          20099.0908,
+          20648.1011,
+          20883.2438
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 1164234,
+          "hash_files": 200000,
+          "hash_bytes": 51200000,
+          "sqlite_commits": 100001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 25600000,
+          "target_hash_bytes": 25600000
+        },
+        "warm": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 236234,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 100000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 236245,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 3,
+          "baseline_hits": 99999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 236598,
+          "hash_files": 100,
+          "hash_bytes": 25600,
+          "sqlite_commits": 102,
+          "baseline_hits": 99900,
+          "source_hash_bytes": 25600,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 236245,
+          "hash_files": 1,
+          "hash_bytes": 256,
+          "sqlite_commits": 2,
+          "baseline_hits": 99999,
+          "source_hash_bytes": 256,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 236233,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 2,
+          "baseline_hits": 99999,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 8036,
+          "metadata_queries": 1400398,
+          "hash_files": 200000,
+          "hash_bytes": 51200000,
+          "sqlite_commits": 100002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 25600000,
+          "target_hash_bytes": 25600000
+        },
+        "cold_start": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 236234,
+          "hash_files": 0,
+          "hash_bytes": 0,
+          "sqlite_commits": 1,
+          "baseline_hits": 100000,
+          "source_hash_bytes": 0,
+          "target_hash_bytes": 0
+        }
+      }
+    },
+    {
+      "source": "usb",
+      "target": "nvme",
+      "dataset_per_endpoint": {
+        "files": 100000,
+        "directories": 2008,
+        "bytes": 25600000
+      },
+      "scan_ms": {
+        "first": [
+          605240.7972,
+          61361.655,
+          48491.0689,
+          49422.3435,
+          47834.4135,
+          72261.6693,
+          58402.5241,
+          50415.3061,
+          50402.9955,
+          47923.4046
+        ],
+        "warm": [
+          23427.2984,
+          19633.518,
+          19396.0506,
+          20135.771,
+          20470.7192,
+          20364.6058,
+          24146.6061,
+          20345.2034,
+          19531.4932,
+          19731.9933
+        ],
+        "single_same_mtime": [
+          35706.8705,
+          42193.2542,
+          19651.5174,
+          19973.6263,
+          19993.3339,
+          20180.4098,
+          20704.3481,
+          20780.1725,
+          19474.1191,
+          19046.0249
+        ],
+        "batch": [
+          21362.1904,
+          31829.7865,
+          29698.919,
+          20065.9046,
+          19241.3248,
+          23691.5,
+          20995.2659,
+          20392.032,
+          19704.8444,
+          19136.9749
+        ],
+        "rename": [
+          20030.1558,
+          28835.3746,
+          19583.7412,
+          21962.1973,
+          38167.4199,
+          25880.5356,
+          20125.9585,
+          20382.8911,
+          19764.4297,
+          18953.5057
+        ],
+        "delete": [
+          21348.6806,
+          36393.61,
+          19663.0452,
+          19638.3046,
+          19766.8381,
+          29798.0083,
+          20462.8443,
+          30252.4455,
+          19490.2123,
+          18906.3976
+        ],
+        "deep": [
+          88811.2383,
+          124385.9145,
+          76221.129,
+          80639.1846,
+          77084.0583,
+          128086.4175,
+          71540.3024,
+          70915.9052,
+          68395.3341,
+          65871.7835
+        ],
+        "cold_start": [
+          51629.4679,
+          52642.0919,
+          26578.6336,
+          26182.6264,
+          40131.3803,
+          26596.7322,
+          26815.9715,
+          25613.361,
+          26572.7084,
+          25650.5587
+        ]
+      },
+      "process_to_preview_ms": {
+        "first": [
+          605397.1802,
+          61532.8693,
+          48658.0639,
+          49621.1039,
+          47986.2248,
+          72461.4605,
+          58553.5194,
+          50575.2157,
+          50551.5827,
+          48082.5547
+        ],
+        "cold_start": [
+          51819.6212,
+          52808.0367,
+          26739.8345,
+          26348.413,
+          40290.4368,
+          26754.7749,
+          26988.28,
+          25765.294,
+          26736.9774,
+          25808.4152
+        ]
+      },
+      "counters": {
+        "first": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 1078706,
+          "hash_files": 200000,
+          "hash_bytes": 51200000,
+          "sqlite_commits": 100001,
+          "baseline_hits": 0,
+          "source_hash_bytes": 25600000,
+          "target_hash_bytes": 25600000
+        },
+        "warm": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 466170,
+          "hash_files": 67232,
+          "hash_bytes": 17211392,
+          "sqlite_commits": 1,
+          "baseline_hits": 32768,
+          "source_hash_bytes": 17211392,
+          "target_hash_bytes": 0
+        },
+        "single_same_mtime": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 466170,
+          "hash_files": 67232,
+          "hash_bytes": 17211392,
+          "sqlite_commits": 2,
+          "baseline_hits": 32768,
+          "source_hash_bytes": 17211392,
+          "target_hash_bytes": 0
+        },
+        "batch": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 466257,
+          "hash_files": 67257,
+          "hash_bytes": 17217792,
+          "sqlite_commits": 101,
+          "baseline_hits": 32743,
+          "source_hash_bytes": 17217792,
+          "target_hash_bytes": 0
+        },
+        "rename": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 466170,
+          "hash_files": 67232,
+          "hash_bytes": 17211392,
+          "sqlite_commits": 2,
+          "baseline_hits": 32768,
+          "source_hash_bytes": 17211392,
+          "target_hash_bytes": 0
+        },
+        "delete": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 466166,
+          "hash_files": 67231,
+          "hash_bytes": 17211136,
+          "sqlite_commits": 2,
+          "baseline_hits": 32768,
+          "source_hash_bytes": 17211136,
+          "target_hash_bytes": 0
+        },
+        "deep": {
+          "directory_enumerations": 8036,
+          "metadata_queries": 1915938,
+          "hash_files": 267232,
+          "hash_bytes": 68411392,
+          "sqlite_commits": 100002,
+          "baseline_hits": 0,
+          "source_hash_bytes": 42811392,
+          "target_hash_bytes": 25600000
+        },
+        "cold_start": {
+          "directory_enumerations": 4018,
+          "metadata_queries": 580248,
+          "hash_files": 100000,
+          "hash_bytes": 25600000,
+          "sqlite_commits": 1,
+          "baseline_hits": 0,
+          "source_hash_bytes": 25600000,
+          "target_hash_bytes": 0
+        }
+      }
+    }
+  ],
+  "collection": {
+    "dataset_per_endpoint": {
+      "vaults": 25,
+      "files_per_vault": 40,
+      "nested": true,
+      "attachment_bytes": 262144,
+      "bytes": 7616300,
+      "files": 1100,
+      "directories": 229,
+      "mode": "mirror/metadata/strict_utf8",
+      "nested_depth": 1,
+      "active_markdown_files": 1000,
+      "active_markdown_bytes_per_file": 960,
+      "video_bytes_per_vault": 4096,
+      "settings_bytes_per_vault": 2,
+      "trash_bytes_per_vault": 10
+    },
+    "source": "nvme",
+    "target": "nvme",
+    "seconds": {
+      "first": {
+        "before": [
+          0.865254600001208,
+          0.8809646999943652,
+          0.8924243000001297,
+          0.8790574999948149,
+          0.8906333999984781,
+          1.0330541000002995,
+          0.8918860999983735,
+          0.8998519000015222,
+          0.9187197999999626,
+          0.9063692999989144
+        ],
+        "after": [
+          0.8499330999984522,
+          0.8693708999999217,
+          0.8891937999942456,
+          0.8797833999997238,
+          0.903996000000916,
+          1.0106379999997444,
+          0.8863569000022835,
+          0.8995047999997041,
+          0.9131935999976122,
+          0.9170709000027273
+        ]
+      },
+      "unchanged": {
+        "before": [
+          0.4400709999972605,
+          0.44326700000237906,
+          0.43680390000372427,
+          0.4436606999952346,
+          0.4457110000003013,
+          0.5258834000051138,
+          0.44788729999709176,
+          0.44706159999623196,
+          0.4537705000038841,
+          0.44633719999546884
+        ],
+        "after": [
+          0.4437289999987115,
+          0.4419110999951954,
+          0.4411663999999291,
+          0.4474523000026238,
+          0.44507400000293273,
+          0.5036667000022135,
+          0.4499528000014834,
+          0.45393519999925047,
+          0.45158919999812497,
+          0.4474668999973801
+        ]
+      },
+      "changed": {
+        "before": [
+          0.4450952999977744,
+          0.4380522999999812,
+          0.4414567999992869,
+          0.44654179999633925,
+          0.4463772999952198,
+          0.469195600002422,
+          0.4435751999990316,
+          0.4491367000009632,
+          0.4558328000057372,
+          0.4474858000030508
+        ],
+        "after": [
+          0.4487675999989733,
+          0.4426459999958752,
+          0.45139770000241697,
+          0.4457043000002159,
+          0.451995800001896,
+          0.4684456000031787,
+          0.4542823000010685,
+          0.46340320000308566,
+          0.45608059999358375,
+          0.45131620000029216
+        ]
+      },
+      "deep": {
+        "before": [
+          0.8715759999977308,
+          0.8788085999985924,
+          0.8793704999989131,
+          0.8788162999990163,
+          0.8879683000050136,
+          0.9208364000005531,
+          0.904632899997523,
+          0.9087395000024117,
+          0.9227131000006921,
+          0.9621439999973518
+        ],
+        "after": [
+          0.8733314999990398,
+          0.8817831999986083,
+          0.8905672999972012,
+          0.8839977000025101,
+          0.8983538000029512,
+          0.9677032999970834,
+          0.8976669999974547,
+          0.8864926000023843,
+          0.9025268999976106,
+          0.9092237000004388
+        ]
+      },
+      "statistics_metadata": {
+        "before": [
+          0.12088139999832492,
+          0.12017840000044089,
+          0.12223999999696389,
+          0.123920599995472,
+          0.12773910000396427,
+          0.1512587999968673,
+          0.12007119999907445,
+          0.12284609999915119,
+          0.12104170000384329,
+          0.13513070000044536
+        ],
+        "after": [
+          0.12252119999902789,
+          0.12090279999392806,
+          0.12151579999772366,
+          0.12038570000004256,
+          0.12365759999374859,
+          0.12746429999970132,
+          0.12045609999768203,
+          0.12679909999860683,
+          0.12479019999591401,
+          0.12425489999441197
+        ]
+      },
+      "statistics_utf8": {
+        "before": [
+          0.1938501999975415,
+          0.19607449999602977,
+          0.1896366000000853,
+          0.1909003999971901,
+          0.19815709999966202,
+          0.29331339999771444,
+          0.1900857000000542,
+          0.19374400000378955,
+          0.1940013999992516,
+          0.19459520000236807
+        ],
+        "after": [
+          0.1899554999981774,
+          0.18977770000492455,
+          0.18900569999823347,
+          0.1882949999999255,
+          0.19296420000318903,
+          0.2929517000011401,
+          0.18711430000257678,
+          0.19121789999917382,
+          0.1891574999972363,
+          0.1927263999969
+        ]
+      },
+      "archive": {
+        "before": [
+          0.27082510000036564,
+          0.2711372999983723,
+          0.27339840000058757,
+          0.2804665000003297,
+          0.2769854999933159,
+          0.28727100000105565,
+          0.2781193000046187,
+          0.27396919999591773,
+          0.27836670000397135,
+          0.28086879999318626
+        ],
+        "after": [
+          0.275472000001173,
+          0.27255280000099447,
+          0.27923829999781447,
+          0.2706378000002587,
+          0.28194059999805177,
+          0.3841465000004973,
+          0.2838871999992989,
+          0.2792369000017061,
+          0.2793844000043464,
+          0.2838633999999729
+        ]
+      },
+      "cancel": {
+        "before": [
+          0.002421000004687812,
+          0.0022361000010278076,
+          0.002554200000304263,
+          0.0022740000058547594,
+          0.002456399997754488,
+          0.002627900001243688,
+          0.002485699995304458,
+          0.002431000000797212,
+          0.0023707000000285916,
+          0.0022014000060153194
+        ],
+        "after": [
+          0.0023209000064525753,
+          0.0027222999997320585,
+          0.002184500001021661,
+          0.0028318000040599145,
+          0.002286800001456868,
+          0.0028114000015193596,
+          0.0023368000038317405,
+          0.0023866000046837144,
+          0.0028374000030453317,
+          0.0026085999998031184
+        ]
+      },
+      "error": {
+        "before": [
+          0.1151635999995051,
+          0.11409930000081658,
+          0.11586929999612039,
+          0.11577930000203196,
+          0.11599810000188882,
+          0.156262999997125,
+          0.14074540000001434,
+          0.11854410000523785,
+          0.11698510000132956,
+          0.11717899999348447
+        ],
+        "after": [
+          0.11317289999715285,
+          0.11356569999770727,
+          0.1109398999979021,
+          0.11633710000023711,
+          0.11883180000586435,
+          0.12546830000064801,
+          0.11824730000080308,
+          0.11754490000021178,
+          0.11668569999892497,
+          0.1144036000041524
+        ]
+      },
+      "error_partial": {
+        "before": [
+          0.11903810000512749,
+          0.11747539999487344,
+          0.11967609999555862,
+          0.1261298000026727,
+          0.12095219999901019,
+          0.11635039999964647,
+          0.12083780000102706,
+          0.1236164000001736,
+          0.12032710000494262,
+          0.11919679999846267
+        ],
+        "after": [
+          0.12074650000431575,
+          0.11922770000091987,
+          0.11946850000094855,
+          0.11859069999627536,
+          0.12186490000021877,
+          0.11923479999677511,
+          0.11773900000116555,
+          0.11885459999757586,
+          0.11967949999962002,
+          0.12113980000140145
+        ]
+      },
+      "new_vault": {
+        "before": [
+          0.8778816000049119,
+          0.9134713000021293,
+          0.8954185999973561,
+          0.915613499993924,
+          0.9415803000010783,
+          0.9401789999974426,
+          0.8771722000019508,
+          0.9229114000045229,
+          0.9003955000007409,
+          0.9427175000018906
+        ],
+        "after": [
+          0.915978000004543,
+          0.8869696000037948,
+          0.9030537999933586,
+          0.8894708000007086,
+          0.9571501000027638,
+          0.903887799999211,
+          0.9115084000004572,
+          0.9015730999963125,
+          0.9195166000063182,
+          0.9048938999985694
+        ]
+      },
+      "final_change": {
+        "before": [
+          0.9184287999960361,
+          0.8913391999958549,
+          0.8978550999963772,
+          0.882948899998155,
+          0.9990580000012415,
+          0.895689199998742,
+          0.9199275999999372,
+          0.8908458000005339,
+          0.920962000003783,
+          0.908818900003098
+        ],
+        "after": [
+          0.8700084000010975,
+          0.9177949000004446,
+          0.8824055000004591,
+          0.9095162000012351,
+          0.9321788999950513,
+          0.9536519999965094,
+          0.8943942999976571,
+          0.9184282999995048,
+          0.9010649000047124,
+          0.9145996000006562
+        ]
+      }
+    },
+    "cancel_latency_seconds": {
+      "before": [
+        0.00017300000035902485,
+        3.0499999411404133e-05,
+        0.00016680000408086926,
+        3.060000017285347e-05,
+        0.0001590999963809736,
+        3.560000186553225e-05,
+        0.00016170000162674114,
+        2.8700000257231295e-05,
+        0.00013780000153928995,
+        2.8200003725942224e-05
+      ],
+      "after": [
+        3.530000685714185e-05,
+        0.00014089999604038894,
+        3.170000127283856e-05,
+        0.0002330999996047467,
+        2.9599999834317714e-05,
+        0.0002158999996026978,
+        3.1600000511389226e-05,
+        0.00017859999934444204,
+        2.8100002964492887e-05,
+        0.00016289999621221796
+      ]
+    },
+    "reference_counters": {
+      "first": {
+        "observed_enumerations": 1020,
+        "observed_metadata": 42198,
+        "observed_hash_files": 2288,
+        "observed_hash_bytes": 15841904,
+        "sqlite_commits": 1145
+      },
+      "unchanged": {
+        "observed_enumerations": 1020,
+        "observed_metadata": 28830,
+        "observed_hash_files": 0,
+        "observed_hash_bytes": 0,
+        "sqlite_commits": 1
+      },
+      "changed": {
+        "observed_enumerations": 1020,
+        "observed_metadata": 28845,
+        "observed_hash_files": 1,
+        "observed_hash_bytes": 960,
+        "sqlite_commits": 3
+      },
+      "deep": {
+        "observed_enumerations": 1020,
+        "observed_metadata": 42198,
+        "observed_hash_files": 2288,
+        "observed_hash_bytes": 15841904,
+        "sqlite_commits": 1170
+      },
+      "statistics_metadata": {
+        "observed_enumerations": 386,
+        "observed_metadata": 11245,
+        "observed_hash_files": 0,
+        "observed_hash_bytes": 0,
+        "sqlite_commits": 0
+      },
+      "statistics_utf8": {
+        "observed_enumerations": 386,
+        "observed_metadata": 13553,
+        "observed_hash_files": 0,
+        "observed_hash_bytes": 0,
+        "sqlite_commits": 0
+      },
+      "archive": {
+        "observed_enumerations": 460,
+        "observed_metadata": 22070,
+        "observed_hash_files": 1075,
+        "observed_hash_bytes": 7513900,
+        "sqlite_commits": 0
+      },
+      "cancel": {
+        "observed_enumerations": 4,
+        "observed_metadata": 156,
+        "observed_hash_files": 0,
+        "observed_hash_bytes": 0,
+        "sqlite_commits": 0
+      },
+      "error": {
+        "observed_enumerations": 562,
+        "observed_metadata": 11542,
+        "observed_hash_files": 0,
+        "observed_hash_bytes": 0,
+        "sqlite_commits": 0
+      },
+      "error_partial": {
+        "observed_enumerations": 511,
+        "observed_metadata": 11951,
+        "observed_hash_files": 0,
+        "observed_hash_bytes": 0,
+        "sqlite_commits": 0
+      },
+      "new_vault": {
+        "observed_enumerations": 1024,
+        "observed_metadata": 42303,
+        "observed_hash_files": 2288,
+        "observed_hash_bytes": 15841904,
+        "sqlite_commits": 1145
+      },
+      "final_change": {
+        "observed_enumerations": 1020,
+        "observed_metadata": 42204,
+        "observed_hash_files": 2288,
+        "observed_hash_bytes": 15841904,
+        "sqlite_commits": 1145
+      }
+    }
+  },
+  "initial_copy": [
+    {
+      "source": "nvme",
+      "target": "nvme",
+      "dataset": {
+        "files": 1001,
+        "directories": 28,
+        "bytes": 10436608,
+        "largest_file": 8388608
+      },
+      "seconds": {
+        "reference": {
+          "preview_seconds": [
+            0.2231559,
+            0.2217164,
+            0.2217792,
+            0.2298079,
+            0.2299523,
+            0.225754,
+            0.2344939,
+            0.2374613,
+            0.2296968,
+            0.2303211
+          ],
+          "execute_seconds": [
+            5.3685695,
+            2.6321664,
+            2.8014495,
+            2.6508304,
+            2.6882978,
+            2.6611843,
+            2.762701,
+            2.7425634,
+            2.7529679,
+            2.845839
+          ],
+          "warm": [
+            0.1601613,
+            0.1595511,
+            0.1564201,
+            0.1578973,
+            0.1595189,
+            0.1620413,
+            0.1614326,
+            0.1697624,
+            0.1700792,
+            0.1633464
+          ],
+          "deep": [
+            0.6155848,
+            0.5840875,
+            0.6293062,
+            0.6003672,
+            0.612708,
+            0.6069939,
+            0.6048771,
+            0.6139172,
+            0.6309911,
+            0.6079757
+          ]
+        },
+        "current": {
+          "preview_seconds": [
+            0.2251945,
+            0.2323747,
+            0.2216554,
+            0.2229039,
+            0.2299564,
+            0.2225141,
+            0.2266386,
+            0.2162328,
+            0.2314199,
+            0.2247151
+          ],
+          "execute_seconds": [
+            2.6324761,
+            2.6052108,
+            2.72342,
+            2.6561628,
+            2.626504,
+            2.7878005,
+            2.5336346,
+            2.900152,
+            2.6540615,
+            2.7414029
+          ],
+          "warm": [
+            0.1638603,
+            0.1585225,
+            0.1599267,
+            0.1600423,
+            0.1582704,
+            0.1598675,
+            0.1617075,
+            0.1656316,
+            0.1644892,
+            0.1660655
+          ],
+          "deep": [
+            0.6073179,
+            0.5920498,
+            0.6024867,
+            0.6152237,
+            0.5973444,
+            0.6104283,
+            0.6109113,
+            0.6263198,
+            0.6261296,
+            0.6021166
+          ]
+        }
+      },
+      "passed_full_sha256_audits": {
+        "reference": 10,
+        "current": 10,
+        "current_counted": 1,
+        "create_only_counted": 1
+      }
+    },
+    {
+      "source": "nvme",
+      "target": "usb",
+      "dataset": {
+        "files": 1001,
+        "directories": 28,
+        "bytes": 10436608,
+        "largest_file": 8388608
+      },
+      "seconds": {
+        "reference": {
+          "preview_seconds": [
+            0.2294606,
+            0.2464414,
+            0.2296526,
+            0.2473301,
+            0.2317103,
+            0.2278247,
+            0.2287279,
+            0.2244421,
+            0.2181095,
+            0.2326719
+          ],
+          "execute_seconds": [
+            4.9020735,
+            5.3995894,
+            5.2344272,
+            5.1656214,
+            5.2786106,
+            5.2517212,
+            5.2442789,
+            5.15067,
+            4.9407385,
+            5.2473362
+          ],
+          "warm": [
+            0.3497888,
+            0.3522155,
+            0.3610501,
+            0.3444208,
+            0.3556694,
+            0.3618022,
+            0.3471944,
+            0.3634647,
+            0.3458151,
+            0.3587059
+          ],
+          "deep": [
+            0.6690921,
+            0.6474614,
+            0.6537736,
+            0.6346411,
+            0.6478537,
+            0.6441799,
+            0.6348325,
+            0.6617306,
+            0.6236228,
+            0.6539251
+          ]
+        },
+        "current": {
+          "preview_seconds": [
+            0.2414817,
+            0.2263279,
+            0.229047,
+            0.2387003,
+            0.236686,
+            0.2311326,
+            0.237164,
+            0.2180488,
+            0.2219066,
+            0.2204147
+          ],
+          "execute_seconds": [
+            5.1392285,
+            4.7724462,
+            5.1019797,
+            5.366305,
+            5.1652439,
+            5.2620096,
+            5.1986075,
+            5.2538108,
+            5.2150637,
+            4.8300603
+          ],
+          "warm": [
+            0.3465612,
+            0.3563475,
+            0.3635701,
+            0.3581026,
+            0.3441721,
+            0.3474349,
+            0.3438135,
+            0.3475829,
+            0.3513512,
+            0.3566129
+          ],
+          "deep": [
+            0.6486843,
+            0.6648641,
+            0.6487719,
+            0.6461049,
+            0.6372801,
+            0.6585388,
+            0.6215049,
+            0.6718981,
+            0.6537254,
+            0.6619231
+          ]
+        }
+      },
+      "passed_full_sha256_audits": {
+        "reference": 10,
+        "current": 10,
+        "current_counted": 1,
+        "create_only_counted": 1
+      }
+    }
+  ]
+}

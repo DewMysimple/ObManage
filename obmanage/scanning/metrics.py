@@ -16,6 +16,17 @@ _SCOPES: ContextVar[tuple[str, ...]] = ContextVar("scan_metric_scopes", default=
 _LOG = logging.getLogger("obmanage.scan")
 
 
+def latency_summary(samples):
+    """Summarize independent wall-clock samples in their original units."""
+    from math import ceil, isfinite
+    from statistics import median
+
+    values = sorted(samples)
+    if not values or any(value < 0 or not isfinite(value) for value in values):
+        raise ValueError("Expected finite, nonnegative timing samples")
+    return {"n": len(values), "p50": median(values), "p95": values[ceil(0.95 * len(values)) - 1]}
+
+
 @dataclass
 class ScanMetrics:
     task: str = "scan"

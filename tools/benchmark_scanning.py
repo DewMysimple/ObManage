@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib
 import importlib.util
 import io
@@ -9,7 +10,6 @@ import json
 import os
 import platform
 import shutil
-import statistics
 import subprocess
 import sys
 import tarfile
@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from obmanage.scanning.metrics import ScanMetrics, phase
+from obmanage.scanning.metrics import ScanMetrics, latency_summary, phase
 from obmanage.paths import native, snapshot
 from tools.benchmark_sandbox import sandbox, test_parent
 
@@ -46,6 +46,31 @@ def volume_info(path):
             info["drive_type"] = {
                 2: "removable", 3: "fixed", 4: "network", 5: "optical", 6: "ramdisk",
             }.get(kernel.GetDriveTypeW(mount), "unknown")
+    return info
+
+
+def benchmark_device(path):
+    """Record Windows storage topology outside the timed region, without device identifiers."""
+    info = volume_info(path)
+    if os.name != "nt" or not path.drive.endswith(":"):
+        return info
+    script = """
+    $ErrorActionPreference = 'Stop'
+    $partition = Get-Partition -DriveLetter $env:OBMANAGE_BENCH_DRIVE
+    $disk = $partition | Get-Disk
+    $volume = $partition | Get-Volume
+    $physical = Get-PhysicalDisk -DeviceNumber $disk.Number -ErrorAction SilentlyContinue
+    @{physical_bus=[string]$disk.BusType; media_type=[string]$physical.MediaType;
+      allocation_unit_bytes=[int]$volume.AllocationUnitSize} | ConvertTo-Json -Compress
+    """
+    try:
+        result = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=dict(os.environ, OBMANAGE_BENCH_DRIVE=path.drive[0]),
+            stderr=subprocess.DEVNULL, text=True, timeout=8)
+        info.update(json.loads(result))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
     return info
 
 
@@ -90,13 +115,20 @@ def memory_sample(enabled, metrics):
             metrics.add("process_lifetime_peak_working_set_bytes", peak_rss)
 
 
-def write_report(output, report):
+def report_destination(output):
     output = output.absolute()
     ancestor = next(path for path in output.parents if snapshot(path) is not None)
     test_parent(ancestor)
     output.parent.mkdir(parents=True, exist_ok=True)
     parent, _ = test_parent(output.parent)
-    with open(native(parent / output.name), "x", encoding="utf-8") as handle:
+    destination = parent / output.name
+    if snapshot(destination) is not None:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
+    return destination
+
+
+def write_report(output, report):
+    with open(native(report_destination(output)), "x", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
 
 
@@ -367,7 +399,8 @@ def signature(result):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog="For the exact-size Turbo mirror matrix use tools/benchmark_turbo_scan.py --help.")
     parser.add_argument("--vaults", type=int, default=12)
     parser.add_argument("--files", type=int, default=40)
     parser.add_argument("--repeats", type=int, default=3)
@@ -395,16 +428,18 @@ def main():
     scenarios = [name for name in SCENARIOS if name in args.scenarios]
     if any(s in scenarios for s in ("unchanged", "changed", "deep")) and "first" not in scenarios:
         parser.error("include first when measuring unchanged, changed, or deep")
+    report_destination(args.output)
     external = sandbox(args.test_parent) if args.test_parent is not None else nullcontext(None)
     with reference_package(baseline) as old, sandbox() as base, external as portable_temp:
         local, portable = fixture(base, args.vaults, args.files, portable_temp)
         statistics_root = portable if portable_temp else local
-        report["environment"].update(local=volume_info(local), portable=volume_info(portable),
+        report["environment"].update(local=benchmark_device(local), portable=benchmark_device(portable),
             portable_location="explicit_test_parent" if portable_temp else "system_temp",
             statistics_side="portable" if portable_temp else "local")
         changed = local / "group-0/vault-0/notes/part-0/note-0.md"
         original_body = changed.read_bytes()
-        report["dataset"].update(files=sum(p.is_file() for p in local.rglob("*")),
+        report["dataset"].update(bytes=sum(p.stat().st_size for p in local.rglob("*") if p.is_file()),
+            files=sum(p.is_file() for p in local.rglob("*")),
             directories=sum(p.is_dir() for p in local.rglob("*")), mode="mirror/metadata/strict_utf8",
             nested_depth=1, active_markdown_files=(args.vaults + 1) * args.files,
             active_markdown_bytes_per_file=len(original_body),
@@ -521,10 +556,18 @@ def main():
                     changed.write_bytes(original_body)
             print(f"repeat {repeat + 1}/{args.repeats} complete", flush=True)
     report["medians"] = {}
-    for scenario in {s["scenario"] for s in report["samples"]}:
-        report["medians"][scenario] = {version: statistics.median(
-            s["seconds"]["total"] for s in report["samples"] if s["scenario"] == scenario and s["version"] == version)
-            for version in ("before", "after")}
+    report["timing_seconds"] = {}
+    for scenario in scenarios:
+        summary = {version: latency_summary(s["seconds"]["total"] for s in report["samples"]
+                                            if s["scenario"] == scenario and s["version"] == version)
+                   for version in ("before", "after")}
+        report["medians"][scenario] = {version: value["p50"] for version, value in summary.items()}
+        if args.timing_only and not args.memory:
+            report["timing_seconds"][scenario] = summary
+    if "cancel" in report["timing_seconds"]:
+        report["cancel_latency_seconds"] = {version: latency_summary(
+            s["seconds"]["cancel_latency"] for s in report["samples"] if s["scenario"] == "cancel"
+            and s["version"] == version) for version in ("before", "after")}
     write_report(args.output, report)
     print(json.dumps(report["medians"], indent=2))
 

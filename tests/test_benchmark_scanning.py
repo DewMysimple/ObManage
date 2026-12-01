@@ -7,8 +7,10 @@ import sys
 import pytest
 
 from obmanage.models import SyncError
+from obmanage.scanning.metrics import latency_summary
 from tools.benchmark_sandbox import MARKER, sandbox, test_parent as validate_parent
 from tools.benchmark_scanning import write_report
+from tools.benchmark_turbo_scan import BASELINE as TURBO_BASELINE, FILE_BYTES, fixture_shape, make_fixture
 
 
 def test_benchmark_creates_exclusive_child_without_touching_parent_contents(tmp_path):
@@ -132,3 +134,83 @@ def test_explicit_test_parent_runs_real_fixture_and_keeps_existing_files(tmp_pat
     assert str(tmp_path) not in output.read_text(encoding="utf-8")
     assert list(test_volume.iterdir()) == [sentinel]
     assert sentinel.read_bytes() == b"preserve"
+
+
+def test_latency_summary_uses_median_and_observed_nearest_rank():
+    assert latency_summary(reversed(range(1, 11))) == {"n": 10, "p50": 5.5, "p95": 10}
+    assert latency_summary(range(1, 21)) == {"n": 20, "p50": 10.5, "p95": 19}
+    assert latency_summary([0]) == {"n": 1, "p50": 0, "p95": 0}
+    for invalid in ([], [-1], [float("nan")], [float("inf")]):
+        with pytest.raises(ValueError):
+            latency_summary(invalid)
+
+
+@pytest.mark.parametrize("count", [4, 201, 400])
+def test_matrix_fixture_has_exact_shape_on_each_endpoint(tmp_path, count):
+    source, target = tmp_path / "a", tmp_path / "b"
+    dataset = fixture_shape(count)
+    make_fixture(source, target, count)
+    for root in (source, target):
+        entries = list(root.rglob("*"))
+        files = [path for path in entries if path.is_file()]
+        assert dataset == {"files": len(files), "directories": len(entries) - len(files),
+                           "bytes": sum(path.stat().st_size for path in files)}
+        assert len(files) == count and dataset["bytes"] == count * FILE_BYTES
+    assert all(path.read_bytes() == (target / path.relative_to(source)).read_bytes()
+               for path in source.rglob("*.md"))
+
+
+def test_mirror_matrix_separates_processes_counts_and_timings(tmp_path):
+    output = tmp_path / "mirror.json"
+    target_parent = tmp_path / "private-parent"
+    target_parent.mkdir()
+    sentinel = target_parent / "private-file"
+    sentinel.write_bytes(b"keep")
+    subprocess.run([sys.executable, "tools/benchmark_turbo_scan.py", "--files", "9", "--repeats", "1",
+                    "--output", str(output), "--target-parent", str(target_parent)], check=True, timeout=60)
+    raw = output.read_text(encoding="utf-8")
+    report = json.loads(raw)
+    assert report["engine_commit"] == TURBO_BASELINE
+    assert report["dataset_per_endpoint"] == {"files": 9, "directories": 12, "bytes": 9 * FILE_BYTES}
+    assert len(report["timing"]) == len(report["diagnostics"]) == 1
+    measured, counted = report["timing"][0], report["diagnostics"][0]
+    assert measured.keys() == counted.keys() == report["summary_ms"].keys() == {
+        "first", "warm", "single_same_mtime", "batch", "rename", "delete", "deep", "cold_start"}
+    assert "private-" not in raw and "note-000000" not in raw
+    assert list(target_parent.iterdir()) == [sentinel] and sentinel.read_bytes() == b"keep"
+    for label, row in measured.items():
+        diagnostic = counted[label]
+        assert row["actions"] == diagnostic["actions"] and diagnostic["diagnostics"]["status"] == "success"
+        assert "diagnostics" not in row and "scan_ms" not in diagnostic
+        assert report["summary_ms"][label] == {"n": 1, "p50": row["scan_ms"], "p95": row["scan_ms"]}
+    assert measured["single_same_mtime"]["actions"] == {"update": 1, "skip": 8}
+    assert measured["batch"]["actions"] == {"update": 9}
+    assert measured["rename"]["actions"] == {"add": 1, "delete": 1, "skip": 8}
+    assert measured["delete"]["actions"] == {"delete": 1, "skip": 8}
+    assert measured["cold_start"]["process_to_preview_ms"] >= measured["cold_start"]["scan_ms"]
+    deep = counted["deep"]["diagnostics"]
+    for endpoint in ("source", "target"):
+        assert deep["scopes"][endpoint + "_sha256"]["hash_bytes"] == 9 * FILE_BYTES
+        assert deep["scopes"][endpoint + "_scan"]["directory_enumerations"] == 13
+
+
+@pytest.mark.skipif(os.name != "nt", reason="initial-copy tool binds the Windows system scratch volume")
+def test_initial_copy_timings_and_diagnostics_have_independent_targets(tmp_path):
+    output = tmp_path / "copy.json"
+    target = tmp_path / "dedicated"
+    target.mkdir()
+    subprocess.run([sys.executable, "tools/benchmark_initial_sync.py", "--files", "4", "--rounds", "1",
+                    "--baseline-ref", TURBO_BASELINE, "--target-parent", str(target), "--output", str(output)],
+                   check=True, timeout=60)
+    assert list(target.iterdir()) == []
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["baseline"] == TURBO_BASELINE
+    for label in ("reference", "current", "current_counted", "create_only_counted"):
+        row, = report["samples"][label]
+        assert row["audit"]["verified"] and row["audit"]["sha256_files"] == report["work"]["files"]
+        if label in report["timing_seconds"]:
+            assert row["execution"] is None and row["rescans"]["deep"]["counts"] is None
+            assert report["timing_seconds"][label]["execute_seconds"]["p50"] == row["execute_seconds"]
+        else:
+            assert row["preview"]["counts"]["directory_enumerations"] > 0
+            assert row["execution"]["counts"]["sqlite_commits"] > 0
