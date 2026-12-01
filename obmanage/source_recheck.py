@@ -7,6 +7,7 @@ import os
 import struct
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes as w
 
 from .content_evidence import FileEvidence, journal_generation
@@ -269,6 +270,7 @@ class FileContentLeases:
         self.leases = {}
         self.digests = {}
         self.removal = None
+        self.issuer = None
         self.journal = None
         self.read_workers = 1
 
@@ -281,6 +283,10 @@ class FileContentLeases:
             try:
                 observer.removal = _VolumeRemoval(volume, observer.cache)
                 observer.read_workers = 1 if observer.removal.seek_penalty else 4
+                # Windows cancels pending oplocks issued by a thread when it
+                # exits. Desktop previews, syncs and realtime setup each have
+                # a different worker. Give these requests a volume-lifetime owner.
+                observer.issuer = ThreadPoolExecutor(1, thread_name_prefix="obmanage-file-tracking")
             except OSError:
                 observer.close()
                 return None
@@ -292,11 +298,34 @@ class FileContentLeases:
     def watch_file(self, relative, path):
         if self.cache.disabled or (self.names is not None and relative not in self.names):
             return None
-        if self.intact(relative):
-            return self.leases[relative]
-        self.digests.pop(relative, None)
-        self.leases[relative] = self.cache.watch(path)
-        return self.leases[relative]
+        if not self.intact(relative):
+            self._acquire([(relative, path)])
+        return self.leases.get(relative)
+
+    def watch_files(self, root, names):
+        if self.cache.disabled:
+            return
+        missing = [(name, os.path.join(root, name)) for name in names
+                   if (self.names is None or name in self.names) and not self.intact(name)]
+        if missing:
+            self._acquire(missing)
+
+    def _acquire(self, paths):
+        def request():
+            return [(name, self.cache.watch(path)) for name, path in paths]
+
+        if self.issuer is None:
+            granted = request()
+        else:
+            try:
+                pending = self.issuer.submit(request)
+            except RuntimeError:
+                self.cache.disable()
+                return
+            granted = pending.result()
+        for name, grant in granted:
+            self.digests.pop(name, None)
+            self.leases[name] = grant
 
     def intact(self, relative):
         lease = self.leases.get(relative)
@@ -328,6 +357,10 @@ class FileContentLeases:
             self.digests.pop(name, None)
 
     def close(self):
+        if self.issuer is not None:
+            self.cache.disable()
+            self.issuer.shutdown(wait=True, cancel_futures=True)
+            self.issuer = None
         if self.removal is not None:
             self.removal.close()
             self.removal = None

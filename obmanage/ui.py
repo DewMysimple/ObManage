@@ -2338,7 +2338,7 @@ class MainWindow(QMainWindow):
 
     def _finish_exit(self) -> None:
         self._mirror_engine.content_cache.close()
-        self.pages["backup"]._engine.content_cache.close()
+        self.pages["vault_backup"]._engine.content_cache.close()
         self.tray.hide()
         if self._log_dialog:
             self._log_dialog.hide()

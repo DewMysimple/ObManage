@@ -1,15 +1,34 @@
 """Exercise native advisory breaks through the reviewed mirror workflow."""
 import os
 from dataclasses import replace
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
 from obmanage.engine import SyncEngine
-from obmanage.paths import canonical
+from obmanage.paths import canonical, volume_identity
 from obmanage.scanning.metrics import ScanMetrics
-from obmanage.source_recheck import SourceRecheck, _WindowsReadCache
+from obmanage.source_recheck import FileContentLeases, SourceRecheck, _WindowsReadCache
 from obmanage.sync_workflow import SyncIntent, SyncRequest, run_sync
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows overlapped I/O")
+def test_volume_owns_batched_requests_after_caller_exits(tmp_path):
+    root = str(tmp_path)
+    observer = FileContentLeases.for_session(root, volume_identity(root))
+    assert observer is not None
+    for name in ("one", "two"):
+        (tmp_path / name).write_bytes(b"same")
+    try:
+        worker = Thread(target=observer.watch_files, args=(root, ("one", "two")))
+        worker.start()
+        worker.join()
+        assert observer.intact("one") and observer.intact("two")
+        (tmp_path / "one").write_bytes(b"edit")
+        assert not observer.intact("one") and observer.intact("two")
+    finally:
+        observer.close()
+    assert not observer.cache.pending and not observer.cache.worker.is_alive()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows overlapped I/O")

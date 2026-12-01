@@ -24,7 +24,8 @@ from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, Time
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
-from itertools import batched, chain
+from functools import partial
+from itertools import batched, chain, islice
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -244,7 +245,7 @@ def _check_inventory(plan, side, expected, observed, cancel, message, *, invento
     if observed != expected and settings is not None:
         for name, current in observed.items():
             before = expected.get(name)
-            if before != current and settings.accepts(side, name, before, current, cancel, _hash_file):
+            if before != current and settings.accepts(side, name, before, current, cancel, partial(_hash_side, side)):
                 expected[name] = current
                 # The exFAT observer may have supplied just the dirty part of the source.
                 plan.context[side + "_entries"][name] = current
@@ -475,6 +476,7 @@ class _ContentReadAhead:
     def __init__(self, plan, side, candidates, observer, cancel):
         self.side, self.root = side, getattr(plan, side)
         self.candidates = iter(candidates)
+        self.armed = iter(())
         self.observer = observer
         self.stop = threading.Event()
         self.cancel = _CombinedCancel(cancel, self.stop)
@@ -521,11 +523,16 @@ class _ContentReadAhead:
     def fill(self):
         while len(self.pending) < self.window and not self.observer.cache.disabled:
             _cancelled(self.cancel)
-            row = next(self.candidates, None)
+            row = next(self.armed, None)
             if row is None:
-                break
+                batch = list(islice(self.candidates, 64))
+                if not batch:
+                    break
+                self.observer.watch_files(self.root, (name for name, _ in batch))
+                self.armed = iter(batch)
+                row = next(self.armed)
             name, state = row
-            grant = self.observer.watch_file(name, os.path.join(self.root, name))
+            grant = self.observer.leases.get(name)
             if grant is None:
                 continue
             progress_bytes = [0]
@@ -1146,8 +1153,11 @@ class SyncEngine:
                         if proof is not None and proof.version is not None and not deep:
                             stamps[name] = proof.version
                             continue
-                        observer.watch_file(name, os.path.join(root, name))
                     missing[name] = state
+                if observer is not None and volume.lower().endswith(":ntfs"):
+                    for names in batched(missing, 64):
+                        _cancelled(cancel)
+                        observer.watch_files(root, names)
                 stamps.update(_parallel_versions(plan, side, missing, cancel))
                 for name, state in missing.items():
                     _cancelled(cancel)
@@ -1999,6 +2009,7 @@ class SyncEngine:
         pinned = ExitStack()
         write_started = final_started = None
         preflight_complete = False
+        preflight_bytes = {"source": 0, "target": 0}
         try:
             with phase("execute_preflight"):
                 self._check_plan_scope(plan, cancel)
@@ -2033,7 +2044,8 @@ class SyncEngine:
                                 else FileContentLeases.for_target(plan))
                 if target_cache is not None:
                     pinned.callback(target_cache.close)
-                self._validate_plan(plan, cancel, progress, source_cache, target_cache)
+                with _COMPARISON_BYTES.set((preflight_bytes, threading.Lock())):
+                    self._validate_plan(plan, cancel, progress, source_cache, target_cache)
             preflight_complete = True
             write_started = time.monotonic()
             result.skipped_files = counts["skip"]
@@ -2330,7 +2342,8 @@ class SyncEngine:
             self.__dict__.pop("_execution_target_states", None)
             finished = time.monotonic()
             result.duration_seconds = finished - started
-            timings = [f"写前复核 {(write_started or finished) - started:.1f} 秒"]
+            timings = [f"写前复核 {(write_started or finished) - started:.1f} 秒"
+                       f"（正文读取来源 {format_bytes(preflight_bytes['source'])}、目标 {format_bytes(preflight_bytes['target'])}）"]
             if write_started is not None:
                 timings.append(f"准备与复制 {(final_started or finished) - write_started:.1f} 秒")
             if final_started is not None:

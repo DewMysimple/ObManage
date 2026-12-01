@@ -1,4 +1,7 @@
 """Drive repository drill-down, checkboxes and the actual Qt execution buttons."""
+import os
+from pathlib import Path
+
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 import pytest
@@ -7,6 +10,63 @@ from obmanage.settings import SettingsStore
 from test_incremental import vault
 from test_realtime_page import app, shell
 from test_ui import pump_until, wait_for_confirmation
+
+
+def test_exit_closes_both_pages_file_tracking_before_quitting(app, shell, monkeypatch):
+    window, *_ = shell
+    closed = []
+    monkeypatch.setattr(window._mirror_engine.content_cache, "close", lambda: closed.append("mirror"))
+    monkeypatch.setattr(window.pages["vault_backup"]._engine.content_cache, "close",
+                        lambda: closed.append("vault_backup"))
+    monkeypatch.setattr(app, "quit", lambda: closed.append("quit"))
+    window.request_exit()
+    assert closed == ["mirror", "vault_backup", "quit"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file tracking across actual desktop worker exits")
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+@pytest.mark.parametrize("edited", [False, True])
+def test_desktop_sync_keeps_preview_bytes_across_worker_exit(app, shell, monkeypatch, key, edited):
+    from obmanage import engine, paths
+
+    window, local, mirror, backup = shell
+    portable = mirror if key == "mirror" else backup
+    page = window if key == "mirror" else window.pages[key]
+    window._show_page(key)
+    page.set_direction("to_local")
+    for root in (local, portable):
+        (root / "quiet.md").write_bytes(b"quiet")
+        (root / "edit.md").write_bytes(b"same")
+    (portable / "new.md").write_bytes(b"from disk")
+    volume = paths.volume_identity
+    def weak_volume(path):
+        value = volume(path)
+        return value.rsplit(":", 1)[0] + ":exfat" if Path(path) == portable else value
+    monkeypatch.setattr(paths, "volume_identity", weak_volume)
+    hashed = []
+    hash_file = engine._hash_file
+    def record(path, *args, **kwargs):
+        hashed.append(Path(paths.canonical(path)))
+        return hash_file(path, *args, **kwargs)
+    monkeypatch.setattr(engine, "_hash_file", record)
+
+    page.analyze_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.can_execute and portable / "quiet.md" in hashed
+    hashed.clear()
+    if edited:
+        path = portable / "edit.md"
+        before = path.stat()
+        path.write_bytes(b"edit")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    (page.sync_button if key == "mirror" else page.execute_button).click()
+    pump_until(app, lambda: not window.busy)
+    assert page.last_result.status == ("failed" if edited else "success")
+    assert (local / "new.md").exists() == (not edited)
+    assert (local / "edit.md").read_bytes() == b"same"
+    assert portable / "quiet.md" not in hashed
+    expected_bytes = "4 B" if edited else "0 B"
+    assert f"正文读取来源 {expected_bytes}、目标 0 B" in page.last_result.timing_summary
 
 
 def click_group(browser, key, *, checkbox=False):
