@@ -15,7 +15,8 @@ from ..vault_scope import VaultScope, path_key
 
 _ACTIONS = (("新增", ("add", "mkdir")), ("更新", ("update", "rename")),
             ("删除", ("delete", "rmdir")), ("打包", ("archive",)), ("目录", ("directory",)),
-            ("跳过", ("skip",)), ("排除", ("exclude",)), ("待同步", ("defer",)), ("异常", ("error",)))
+            ("跳过", ("skip",)), ("排除", ("exclude",)), ("待同步", ("defer",)), ("待复核", ("verify",)),
+            ("异常", ("error",)))
 WRITE_ACTIONS = {"add", "mkdir", "update", "rename", "delete", "rmdir"}
 
 
@@ -260,7 +261,7 @@ class VaultPreview(QWidget):
 
     def can_sync(self, layout=None):
         counts, _ = self.totals(layout)
-        return not counts["error"] and any(counts[a] for a in WRITE_ACTIONS)
+        return not counts["error"] and (counts["verify"] > 0 or any(counts[a] for a in WRITE_ACTIONS))
 
     def totals(self, layout=None):
         counts, size = Counter(), 0

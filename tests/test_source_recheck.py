@@ -50,6 +50,34 @@ def test_break_is_visible_while_completion_collector_is_delayed(tmp_path, monkey
         cache.close()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing and oplocks")
+def test_content_writer_waits_until_its_cached_proof_is_invalid(tmp_path, monkeypatch):
+    path = tmp_path / "note.md"
+    path.write_bytes(b"old")
+    release = Event()
+    collect = _WindowsReadCache._serve_breaks
+
+    def delayed(cache):
+        release.wait()
+        collect(cache)
+
+    monkeypatch.setattr(_WindowsReadCache, "_serve_breaks", delayed)
+    cache = _WindowsReadCache(individual_files=True)
+    writer = Thread(target=path.write_bytes, args=(b"new",))
+    try:
+        grant = cache.watch(str(path), content=True)
+        assert grant is not None and grant.intact
+        writer.start()
+        assert cache.wait(grant.io.event, 3000) == 0
+        assert not grant.intact and writer.is_alive()
+    finally:
+        release.set()
+        cache.close()
+        if writer.ident is not None:
+            writer.join(3)
+    assert not writer.is_alive() and path.read_bytes() == b"new"
+
+
 @pytest.fixture
 def reviewed(tmp_path, monkeypatch):
     if os.name != "nt":
@@ -213,10 +241,10 @@ def test_denied_read_cache_grant_falls_back_to_live_scope(reviewed, monkeypatch,
     denied = {"root": source, "directory": folder, "file": keep}[missing]
     watch = _WindowsReadCache.watch
 
-    def grant(cache, path):
+    def grant(cache, path, *, content=False):
         if os.path.normcase(canonical(path)) == os.path.normcase(str(denied)):
             return None
-        return watch(cache, path)
+        return watch(cache, path, content=content)
 
     monkeypatch.setattr(_WindowsReadCache, "watch", grant)
     writer = None

@@ -176,6 +176,232 @@ def tracked_disk(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["mirror", "no_video"])
 @pytest.mark.parametrize("reverse", [False, True])
+def test_cold_preview_checks_notes_and_resolves_attachment_history_before_writing(
+        tmp_path, tracked_disk, mode, reverse):
+    disk, hashed = tracked_disk
+    first, req, src, dst = endpoints(tmp_path, mode, reverse)
+    data = b"A" * (128 * 1024)
+    for root in (src, dst):
+        for name in ("note.md", "view.canvas", "settings.json", "large.bin", "short.bin", "movie.mp4"):
+            (root / name).write_bytes(data if name != "short.bin" else b"short")
+    # Seed only the reverse direction, then discard all live leases, as on desktop restart.
+    assert first.analyze(str(dst), str(src), mode=mode).can_execute
+    first.content_cache.close()
+    (src / "new").write_bytes(b"new")
+    (dst / "old").write_bytes(b"obsolete")
+    edit_preserving_times(disk / "note.md", b"N" + data[1:])
+    engine = mirror.SyncEngine(first.state_dir)
+    try:
+        hashed.clear()
+        plan = run_sync(engine, req, Event(), None)
+        expected = {"large.bin", "movie.mp4"} if mode == "mirror" else {"large.bin"}
+        assert {row.relative_path for row in plan.items if row.action == "verify"} == expected
+        assert not any(disk / name in hashed for name in expected)
+        assert {disk / name for name in ("note.md", "view.canvas", "settings.json", "short.bin")} <= set(hashed)
+        assert plan.counts["update"] == plan.counts["delete"] == plan.counts["add"] == 1
+        weak = "source" if reverse else "target"
+        assert all(name not in plan.context[weak + "_proofs"] for name in expected)
+        assert "正文待复核" in plan.analysis_summary
+        hashed.clear()
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None,
+                          confirm=lambda _: pytest.fail("second confirmation"))
+        assert result.status == "success" and result.deleted_files == 1, result.errors
+        assert all(hashed.count(disk / name) == 1 for name in expected)
+        assert result.remaining_plan.counts["verify"] == 0 and not result.remaining_plan.has_changes
+        assert (src / "note.md").read_bytes() == (dst / "note.md").read_bytes()
+        assert result.skipped_files == plan.counts["skip"] + len(expected)
+        hashed.clear()
+        warm = run_sync(engine, req, Event(), None)
+        assert warm.can_execute and not warm.has_changes and not warm.counts["verify"]
+        assert not any(disk / name in hashed for name in expected)
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("actual_writes", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_unobserved_attachment_never_authorizes_skipping_hidden_edits(tmp_path, tracked_disk,
+                                                                     actual_writes, changed):
+    disk, hashed = tracked_disk
+    first, req, src, dst = endpoints(tmp_path)
+    data = b"A" * 131072
+    for root in (src, dst):
+        (root / "attachment").write_bytes(data)
+    assert run_sync(first, req, Event(), None).counts["skip"] == 1
+    first.content_cache.close()
+    if actual_writes:
+        (src / "new").write_bytes(b"new")
+        (dst / "extra").write_bytes(b"keep")
+    if changed:
+        edit_preserving_times(disk / "attachment", data[:70000] + b"B" + data[70001:])
+    engine = mirror.SyncEngine(first.state_dir)
+    try:
+        hashed.clear()
+        quick = run_sync(engine, req, Event(), None)
+        assert quick.can_execute and quick.counts["verify"] == 1 and quick.counts["skip"] == 0
+        assert quick.has_changes == actual_writes and disk / "attachment" not in hashed
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=quick), Event(), None)
+        if changed:
+            assert result.preflight_failed and result.status == "failed" and result.copied_files == result.deleted_files == 0
+            assert result.remaining_plan.counts["update"] == 1 and not result.remaining_plan.counts["verify"]
+            assert (dst / "extra").exists() == actual_writes and not (dst / "new").exists()
+            assert (disk / "attachment").read_bytes()[70000] == ord("B")
+            assert run_sync(engine, req, Event(), None).counts["update"] == 1
+        elif actual_writes:
+            assert result.status == "success" and result.skipped_files == 1
+        else:
+            assert result.counts["skip"] == 1 and not result.counts["verify"] and engine.prepared(result)
+        assert disk / "attachment" in hashed
+    finally:
+        engine.content_cache.close()
+
+
+def test_deep_and_background_analysis_require_bytes_after_restart(tmp_path, tracked_disk):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    for root in (src, dst):
+        (root / "attachment").write_bytes(b"A" * 131072)
+    try:
+        assert run_sync(engine, req, Event(), None).can_execute
+        for options in (dict(deep=True, for_review=True), dict(for_execution=True),
+                        dict(for_review=True, collect_agreement=True), {}):
+            engine.content_cache.close()
+            hashed.clear()
+            plan = engine.analyze(str(src), str(dst), allow_history=True, **options)
+            assert plan.can_execute and plan.counts["skip"] == 1 and not plan.counts["verify"]
+            assert disk / "attachment" in hashed
+            if options.get("deep"):
+                assert src / "attachment" in hashed
+    finally:
+        engine.content_cache.close()
+
+
+def test_cold_read_budget_advances_and_always_checks_changed_paths(tmp_path, tracked_disk, monkeypatch):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    monkeypatch.setattr(mirror, "_HISTORY_READ_FILES", 2)
+    monkeypatch.setattr(mirror, "_HISTORY_READ_BYTES", 8)
+    for root in (src, dst):
+        for i in range(7):
+            (root / f"{i}.md").write_bytes(b"same")
+    try:
+        assert run_sync(engine, req, Event(), None).counts["skip"] == 7
+        engine.content_cache.close()
+        (disk / "6.md").write_bytes(b"changed")
+        (disk / "extra").write_bytes(b"extra")
+        hashed.clear()
+        first = run_sync(engine, req, Event(), None)
+        verified = {p for p in hashed if p.parent == disk}
+        assert first.counts["verify"] == 4 and first.counts["skip"] == 2
+        assert first.counts["update"] == first.counts["delete"] == 1
+        assert len(verified) == 4 and {disk / "6.md", disk / "extra"} <= verified
+        hashed.clear()
+        second = run_sync(engine, req, Event(), None)
+        assert second.counts["verify"] == 2 and second.counts["skip"] == 4
+        newly_read = {p for p in hashed if p.parent == disk}
+        assert len(newly_read) == 2 and verified.isdisjoint(newly_read)
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("open_writer", [False, True])
+def test_ntfs_metadata_hint_cannot_certify_bytes(tmp_path, tracked_disk, monkeypatch, open_writer):
+    disk, _ = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    data = b"A" * 131072
+    for root in (src, dst):
+        (root / "asset").write_bytes(data)
+    try:
+        old = run_sync(engine, req, Event(), None)
+        old_version = old.context["source_proofs"]["asset"].version
+        engine.content_cache.close()
+        (dst / "extra").write_bytes(b"keep")
+        if open_writer:
+            # A metadata query may see a writer's previous version before close.
+            monkeypatch.setattr(mirror, "preview_version_hint", lambda *args: old_version)
+            with (src / "asset").open("r+b", buffering=0) as stream:
+                quick = run_sync(engine, req, Event(), None)
+                assert quick.counts["verify"] == 1 and "asset" not in quick.context["source_proofs"]
+                stream.write(b"B")
+                result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=quick), Event(), None)
+                assert result.preflight_failed and not result.deleted_files
+                assert (disk / "extra").read_bytes() == b"keep"
+        else:
+            edit_preserving_times(src / "asset", data[:70000] + b"B" + data[70001:])
+            quick = run_sync(engine, req, Event(), None)
+            assert quick.counts["update"] == 1 and not quick.counts["verify"]
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_history_preflight_reads_each_large_file_once_and_stops_before_delete(
+        tmp_path, tracked_disk, monkeypatch, cancelled):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    for i in range(68):
+        for root in (src, dst):
+            (root / f"{i}.bin").write_bytes(b"A" * 65536)
+    try:
+        run_sync(engine, req, Event(), None)
+        engine.content_cache.close()
+        (dst / "extra").write_bytes(b"keep")
+        plan = run_sync(engine, req, Event(), None)
+        assert plan.can_execute and plan.counts["verify"] == 68
+        hashed.clear()
+        stop = Event()
+        original = mirror._hash_file
+        def read(path, *args, **kwargs):
+            digest = original(path, *args, **kwargs)
+            if cancelled and Path(path).suffix == ".bin":
+                stop.set()
+            return digest
+        monkeypatch.setattr(mirror, "_hash_file", read)
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), stop, None)
+        assert result.status == ("cancelled" if cancelled else "success"), result.errors
+        assert (disk / "extra").exists() == cancelled
+        if not cancelled:
+            assert sorted(p.name for p in hashed if p.parent == disk and p.suffix == ".bin") == sorted(
+                f"{i}.bin" for i in range(68))
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_scoped_history_never_reads_or_updates_unselected_vault(tmp_path, tracked_disk, reverse):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path, reverse=reverse)
+    data = b"A" * 131072
+    for root in (src, dst):
+        for name in ("one", "two"):
+            (root / name / ".obsidian").mkdir(parents=True)
+            (root / name / "file.bin").write_bytes(data)
+    try:
+        run_sync(engine, req, Event(), None)
+        engine.content_cache.close()
+        edit_preserving_times(disk / "two/file.bin", data[:-1] + b"B")
+        (src / "one/new.md").write_bytes(b"new")
+        plan = run_sync(engine, req, Event(), None)
+        assert plan.counts["verify"] == 2
+        hashed.clear()
+        # A partial execution may run a separate whole-tree read-only refresh
+        # afterwards. Keep preflight evidence separate from that display refresh.
+        observed_at_write = []
+        def progress(event):
+            if event.phase == "copied":
+                observed_at_write.extend(hashed)
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan,
+                                         selected_vaults=frozenset({"one"})), Event(), progress)
+        assert result.status == "success" and result.skipped_files == 1, result.errors
+        assert disk / "one/file.bin" in observed_at_write and disk / "two/file.bin" not in observed_at_write
+        assert (disk / "two/file.bin").read_bytes()[-1:] == b"B"
+        assert result.remaining_plan.counts["update"] == 1 and not result.remaining_plan.counts["verify"]
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("mode", ["mirror", "no_video"])
+@pytest.mark.parametrize("reverse", [False, True])
 def test_continuous_disk_observation_serves_preview_sync_and_next_preview(tmp_path, tracked_disk, mode, reverse):
     disk, hashed = tracked_disk
     engine, request, src, dst = endpoints(tmp_path, mode, reverse)

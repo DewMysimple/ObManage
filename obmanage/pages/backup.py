@@ -53,6 +53,7 @@ BACKUP_FILTERS = (
     ("排除视频", {"exclude"}),
     ("跳过", {"skip"}),
     ("异常", {"error"}),
+    ("待复核", {"verify"}),
 )
 
 _ACTION_COLORS = {
@@ -141,6 +142,8 @@ class BackupPlanTableModel(QAbstractTableModel):
             return f"仅从{self.target_name}删除"
         if item.action == "skip":
             return "跳过 · 无需修改"
+        if item.action == "verify":
+            return "待复核正文"
         if item.action == "error":
             return "无法处理"
         if item.action == "defer":
@@ -668,6 +671,11 @@ class VaultBackupPage(FeaturePage):
             detail = plan.errors[0] if plan.errors else "存在无法安全处理的路径。"
             hint = "可取消勾选异常仓库，再备份其他仓库。" if plan.can_select_vaults else "本轮无法备份。"
             self.set_status(f"{hint} {detail}", "error")
+        elif not plan.has_changes and counts["verify"]:
+            pending = f" 另有 {counts['defer']:,} 个活动配置待备份。" if counts["defer"] else ""
+            self.set_status(f"尚有 {counts['verify']:,} 个非视频文件待复核。点击同步或完整校验非视频内容可核实正文。{pending}")
+            self.empty_title.setText("尚未发现需要写入的变更")
+            self.empty_detail.setText("在“待复核”中查看上次一致的非视频文件。")
         elif not plan.has_changes and counts["defer"]:
             self.set_status(f"{counts['defer']:,} 个活动配置待备份，可在保存完成后重新预览。", "warning")
         elif not plan.has_changes:
@@ -682,6 +690,8 @@ class VaultBackupPage(FeaturePage):
             hint = "同步时需确认清空非视频内容。" if would_empty_target(plan) else f"点击“同步到{target_name}”即可执行。"
             if counts["defer"]:
                 hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
+            if counts["verify"]:
+                hint += f" 写入前会复核 {counts['verify']:,} 个上次一致的文件。"
             self.set_status(f"已排除 {counts['exclude']:,} 个视频。{hint}", "success")
         self.message_logged.emit(
             f"无视频备份分析完成：新增 {counts['add']} 文件 / {counts['mkdir']} 文件夹，"

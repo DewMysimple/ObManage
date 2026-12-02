@@ -76,10 +76,11 @@ def journal_generation(root):
         _close(handle)
 
 
-def _reviewed_fd(path, sequential=False):
+def _reviewed_fd(path, sequential=False, *, attributes_only=False):
     path = native(path)
     flags = 0x00200000 | (0x08000000 if sequential else 0)  # OPEN_REPARSE_POINT, SEQUENTIAL_SCAN
-    handle = _open(path, 0x81, 1 | 4, None, 3, flags, None)  # READ_DATA and READ_ATTRIBUTES
+    access, share = (0x80, 7) if attributes_only else (0x81, 1 | 4)
+    handle = _open(path, access, share, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:
         error = ctypes.WinError(ctypes.get_last_error())
         error.filename = path
@@ -103,8 +104,7 @@ def open_reviewed_file(path, *, sequential=False):
         raise
 
 
-def file_version(path, state, volume):
-    """Obtain a change token for the exact file, requiring a closed writer on Windows."""
+def _file_version(path, state, volume, *, attributes_only):
     if not state["inode"]:
         return None
     if os.name != "nt":
@@ -112,7 +112,7 @@ def file_version(path, state, volume):
     if not volume.lower().startswith("\\\\?\\volume{") or not volume.lower().endswith(":ntfs"):
         return None
     try:
-        fd = _reviewed_fd(path)
+        fd = _reviewed_fd(path, attributes_only=attributes_only)
         try:
             observed = os.fstat(fd)
             if ((observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns)
@@ -123,6 +123,17 @@ def file_version(path, state, volume):
             os.close(fd)
     except OSError:
         return None
+
+
+def file_version(path, state, volume):
+    """Obtain a change token for the exact file, requiring a closed writer on Windows."""
+    return _file_version(path, state, volume, attributes_only=False)
+
+
+def preview_version_hint(path, state, volume):
+    """Probe NTFS metadata without opening file data. An open writer can still be
+    buffering changes, so this token can only filter provisional display rows."""
+    return _file_version(path, state, volume, attributes_only=True)
 
 
 @dataclass(frozen=True, slots=True)

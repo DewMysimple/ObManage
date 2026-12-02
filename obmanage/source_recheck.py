@@ -35,6 +35,11 @@ class _OplockReply(ctypes.Structure):
                 ("share", w.WORD))
 
 
+class _CreateFile2Parameters(ctypes.Structure):
+    _fields_ = (("size", w.DWORD), ("attributes", w.DWORD), ("flags", w.DWORD),
+                ("security_qos", w.DWORD), ("security", w.LPVOID), ("template", w.HANDLE))
+
+
 class _ReadOplock(ctypes.Structure):
     # The kernel owns these buffers until the overlapped request completes.
     _fields_ = (("io", _Overlapped), ("output", _OplockReply))
@@ -62,6 +67,10 @@ class _WindowsReadCache:
 
         self.create = bind("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD,
                            w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+        self.open_atomic = bind("CreateFile2", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD,
+                                w.DWORD, ctypes.POINTER(_CreateFile2Parameters))
+        # OVERLAPPED | OPEN_REPARSE_POINT | OPEN_REQUIRING_OPLOCK
+        self.file_parameters = _CreateFile2Parameters(ctypes.sizeof(_CreateFile2Parameters), 0, 0x40240000)
         self.control = bind("DeviceIoControl", w.BOOL, w.HANDLE, w.DWORD, w.LPVOID,
                             w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.LPVOID)
         self.release = bind("CloseHandle", w.BOOL, w.HANDLE)
@@ -103,7 +112,7 @@ class _WindowsReadCache:
                 if lease is not None:
                     self._release_lease(lease)
                     self.release(lease.io.event)
-                    if not self.individual_files and lease.output.flags & 1:
+                    if not self.individual_files and not lease.content and lease.output.flags & 1:
                         self._disable_locked()
                 elif not ok:
                     self._disable_locked()
@@ -140,15 +149,20 @@ class _WindowsReadCache:
             return (not self.disabled and self.notification is not None
                     and self.wait(self.notification, 0) == 258)
 
-    def watch(self, path):
+    def watch(self, path, *, content=False):
         if self.disabled:
             return None
-        # FILE_READ_ATTRIBUTES, share read/write/delete. Never follow a reparse point.
-        handle = self.create(native(path), 0x80, 7, None, 3, 0x42200000, None)
+        if content:
+            # An advisory break can arrive *after* a buffered write returns.
+            # Denying share-write makes a writer wait for the RH handle to be
+            # released. Atomic open avoids sharing violations while arming it.
+            handle = self.open_atomic(native(path), 0x81, 5, 3, ctypes.byref(self.file_parameters))
+        else:
+            handle = self.create(native(path), 0x80, 7, None, 3, 0x42200000, None)
         if handle == ctypes.c_void_p(-1).value:
             return None
         lease = _ReadOplock()
-        lease.owner, lease.handle = self, handle
+        lease.owner, lease.handle, lease.content = self, handle, content
         with self.lock:
             if (self.disabled or len(self.pending) >= _HANDLE_LIMIT
                     or not self.attach(handle, self.port, 0, 0)):
@@ -225,7 +239,7 @@ class SourceRecheck:
         if relative in self.skipped:
             saved = self.content_leases
             self.files[relative] = (saved.leases[relative] if saved and saved.intact(relative)
-                                    else self.cache.watch(path))
+                                    else self.cache.watch(path, content=True))
 
     def dirty_directories(self):
         if not self.cache.tree_intact():
@@ -262,7 +276,7 @@ class FileContentLeases:
         if not volume.lower().endswith(":exfat"):
             return None
         names = {plan.context["target_names"][os.path.normcase(item.relative_path)]
-                 for item in plan.items if item.action == "skip"}
+                 for item in plan.items if item.action in ("skip", "verify")}
         return cls.for_volume(plan.target, volume, names)
 
     def __init__(self, cache, names):
@@ -312,7 +326,7 @@ class FileContentLeases:
 
     def _acquire(self, paths):
         def request():
-            return [(name, self.cache.watch(path)) for name, path in paths]
+            return [(name, self.cache.watch(path, content=True)) for name, path in paths]
 
         if self.issuer is None:
             granted = request()
@@ -385,6 +399,11 @@ class MirrorContentCache:
     def close(self):
         """Release any media being observed between desktop tasks."""
         self._close_observers(self._observers)
+
+    def tracking_portable_files(self):
+        return any(volume.lower().endswith(":exfat") and not observer.cache.disabled
+                   and any(observer.intact(name) for name in observer.digests)
+                   for (_, volume, _, _), observer in self._observers.items())
 
     def bind(self, context, temporary, inventories, *, deep):
         bound = context["content_observers"] = {}

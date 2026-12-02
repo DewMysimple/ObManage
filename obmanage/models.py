@@ -77,7 +77,7 @@ class SyncPlan:
 
     @property
     def counts(self) -> dict[str, int]:
-        counts = dict.fromkeys(("add", "update", "rename", "delete", "skip", "exclude", "mkdir", "rmdir", "error", "defer"), 0)
+        counts = dict.fromkeys(("add", "update", "rename", "delete", "skip", "exclude", "mkdir", "rmdir", "error", "defer", "verify"), 0)
         counts.update(Counter(item.action for item in self.items))
         return counts
 
@@ -91,7 +91,7 @@ class SyncPlan:
 
     @property
     def has_changes(self) -> bool:
-        return any(item.action not in ("skip", "exclude", "error", "defer") for item in self.items)
+        return any(item.action not in ("skip", "exclude", "error", "defer", "verify") for item in self.items)
 
     @property
     def can_execute(self) -> bool:

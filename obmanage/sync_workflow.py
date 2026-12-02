@@ -58,7 +58,14 @@ def preview_copy(plan: SyncPlan) -> SyncPlan:
 
 
 def _check_no_changes(engine, plan, cancel, progress):
-    pending = engine.validate_plan(plan, cancel=cancel, progress=progress, report_pending=True)
+    try:
+        pending = engine.validate_plan(plan, cancel=cancel, progress=progress, report_pending=True)
+    except (SyncError, OSError) as exc:
+        if not plan.context.get("preview_history"):
+            raise
+        result = SyncResult("failed", preflight_failed=True, errors=[str(exc)],
+                            selected_vaults=plan.selected_vaults)
+        return _refresh_remaining(engine, plan, result, cancel, progress)
     if pending:
         skipped = sum(i.action == "skip" and i.relative_path not in pending for i in plan.items)
         result = SyncResult("pending", skipped_files=skipped, pending_reasons=pending,
@@ -122,6 +129,7 @@ def run_sync(
         plan = engine.analyze(request.source, request.target, deep=request.deep, mode=request.mode,
                               for_execution=request.intent is not SyncIntent.PREVIEW,
                               for_review=request.intent is SyncIntent.PREVIEW,
+                              allow_history=request.intent is SyncIntent.PREVIEW and request.display_selection is None,
                               cancel=cancel, progress=progress)
         if request.scheduled_scope is not None and plan.can_select_vaults:
             scope = request.scheduled_scope

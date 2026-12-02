@@ -101,6 +101,7 @@ ACTION_NAMES = {
     "rmdir": "删除文件夹",
     "error": "无法处理",
     "defer": "待下次同步",
+    "verify": "待复核",
 }
 ACTION_COLORS = {
     "add": "#27735B",
@@ -120,6 +121,7 @@ FILTERS = (
     ("删除", {"delete", "rmdir"}),
     ("跳过", {"skip"}),
     ("异常", {"error"}),
+    ("待复核", {"verify"}),
 )
 
 
@@ -194,6 +196,8 @@ class PlanTableModel(QAbstractTableModel):
             return "跳过 · 无需修改"
         if item.action == "defer":
             return "待下次同步"
+        if item.action == "verify":
+            return "待复核正文"
         if item.action == "error":
             return "无法处理"
         verb = {"add": "新增", "mkdir": "新建文件夹", "update": "覆盖更新", "rename": "重命名"}.get(item.action, item.action)
@@ -244,7 +248,7 @@ class PlanTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             return (
                 f"{self.action_text(item)}\n"
-                f"实际修改位置：{'无' if item.action in ('skip', 'error') else absolute_item_path(self.target_path, item.relative_path)}\n"
+                f"实际修改位置：{'无' if item.action in ('skip', 'verify', 'error') else absolute_item_path(self.target_path, item.relative_path)}\n"
                 f"目标位置：{absolute_item_path(self.target_path, item.relative_path)}\n"
                 f"对应来源：{absolute_item_path(self.source_path, item.relative_path)}\n"
                 f"{self.reason_text(item)}\n"
@@ -1979,6 +1983,12 @@ class MainWindow(QMainWindow):
             for path in plan.pending_settings:
                 self._log(f"待同步配置：{path}", level="warning")
         if not plan.has_changes:
+            if counts["verify"]:
+                pending = f" 另有 {counts['defer']:,} 个活动配置待同步。" if counts["defer"] else ""
+                self._set_status(f"尚有 {counts['verify']:,} 个文件待复核。点击同步或完整内容校验可核实正文。{pending}")
+                self.empty_title.setText("尚未发现需要写入的变更")
+                self.empty_detail.setText("在“待复核”中查看上次一致的文件。")
+                return
             if counts["defer"]:
                 self._set_status(f"{counts['defer']:,} 个活动配置待同步，可在保存完成后重新预览。", "warning")
                 self.empty_title.setText("配置待同步")
@@ -1998,6 +2008,8 @@ class MainWindow(QMainWindow):
             hint = "同步时需确认清空目标。" if would_empty_target(plan) else f"点击“同步到{target_name}”即可执行。"
             if counts["defer"]:
                 hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
+            if counts["verify"]:
+                hint += f" 写入前会复核 {counts['verify']:,} 个上次一致的文件。"
             self._set_status(f"预览已就绪。{hint}", "success")
         elif initial is not None:
             self._set_status("实时同步后仍有差异，可查看明细。", "warning")
@@ -2025,7 +2037,8 @@ class MainWindow(QMainWindow):
             if counts.get("rename") else f"使用{source_name}的内容"
         )
         self.stat_details["delete"].setText(f"{counts['delete']:,} 文件 · {counts['rmdir']:,} 文件夹")
-        self.stat_details["skip"].setText("内容未变化，无需复制")
+        self.stat_details["skip"].setText(
+            f"另有 {counts['verify']:,} 个待复核" if counts["verify"] else "内容未变化，无需复制")
         self.copy_summary.setText(f"待复制  {format_bytes(size)}")
         if totals is not None:
             return
@@ -2374,13 +2387,18 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 self.request_exit()
                 return
-        if self.busy or self.schedule_toggle.isChecked() or any(p.enabled for p in self.live_panels.values()):
+        background = self.busy or self.schedule_toggle.isChecked() or any(p.enabled for p in self.live_panels.values())
+        tracking = not background and self.tray.isVisible() and (
+            self._mirror_engine.content_cache.tracking_portable_files()
+            or self.pages["vault_backup"]._engine.content_cache.tracking_portable_files())
+        if background or tracking:
             event.ignore()
             self._persist()
             if self.tray.isVisible():
                 self.hide()
                 if not self._tray_close_notified:
-                    self._notify("ObManage 已进入托盘", "后台同步继续运行。从托盘菜单选择「退出」可停止。")
+                    detail = "后台任务继续运行。" if background else "移动盘文件继续跟踪，重新打开可复用校验结果。"
+                    self._notify("ObManage 已进入托盘", detail + "从托盘菜单选择「退出」可结束程序。")
                     self._tray_close_notified = True
             else:
                 self._set_status("系统托盘不可用，窗口保留以便管理后台任务。", "warning")

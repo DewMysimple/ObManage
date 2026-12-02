@@ -10,8 +10,10 @@ from .scanning.io import scandir
 from .scanning.metrics import count, measured, phase, scan_task
 
 import hashlib
+import heapq
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -30,7 +32,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from .copying import copy_stream_and_hash
-from .content_evidence import FileEvidence, file_version, open_reviewed_file
+from .content_evidence import FileEvidence, file_version, open_reviewed_file, preview_version_hint
 from .reading import ReadScope, hash_stream
 from .file_types import is_video_filename
 from .models import PlanItem, Progress, SyncCancelled, SyncError, SyncPlan, SyncResult, format_bytes
@@ -45,6 +47,12 @@ from .settings_recheck import (FileChanged, SettingsRecheck, is_live_setting, re
 from .vault_scope import VaultLayout, path_key
 
 HASH_PROGRESS_INTERVAL = 0.08
+# Bound the extra work spent checking already-matching history in an interactive
+# preview. New paths, changed snapshots and broken leases always get a full read.
+_HISTORY_READ_FILES = 512
+_HISTORY_READ_BYTES = 8 * 1024 * 1024
+_SMALL_ATTACHMENT = 64 * 1024
+_NOTE_SUFFIXES = (".md", ".canvas", ".base", ".json")
 ProgressCallback = Callable[[Progress], None] | None
 _WINDOWS_ACCESS_DENIED = 5
 _WINDOWS_ALREADY_EXISTS = 183
@@ -127,6 +135,86 @@ def _matching_baselines(records, source_by_key, target_by_key, source_digests, t
     return matched, stale_paths
 
 
+@dataclass
+class _PreviewHistory:
+    portable: str
+    ntfs: str
+    # Stored NTFS version and last common hash. Neither endpoint is certified by this table.
+    files: dict[str, FileEvidence]
+
+    def expected(self, side, name):
+        proof = self.files.get(name)
+        return FileEvidence(None, proof.digest) if proof is not None and side == self.portable else proof
+
+    def mark_checked(self, plan):
+        rows = []
+        for item in plan.items:
+            if item.action == "verify":
+                key = _key(item.relative_path)
+                expected = self.files[item.relative_path].digest
+                for side in ("source", "target"):
+                    proof = plan.context[side + "_proofs"].get(key)
+                    if proof is None or proof.digest != expected:
+                        raise SyncError(f"文件仍待复核，请重新预览：{item.relative_path}")
+                item = replace(item, action="skip", reason="本轮已核实两端内容一致")
+            rows.append(item)
+        plan.items = rows
+
+
+def _preview_history(plan, forward, reverse, cancel):
+    """Last verified equality is a read-only hint until the exFAT bytes are checked."""
+    context = plan.context
+    for weak, strong in (("source", "target"), ("target", "source")):
+        if (context[weak + "_volume"].lower().endswith(":exfat")
+                and context[strong + "_volume"].lower().endswith(":ntfs")):
+            break
+    else:
+        return None
+    from_portable, from_ntfs = (forward, reverse) if weak == "source" else (reverse, forward)
+    observer = context.get("content_observers", {}).get(weak)
+    entries = context[weak + "_entries"]
+    strong_entries = context[strong + "_entries"]
+    other_spellings = {_key(n) for rows in (forward, reverse) for n in rows if n not in entries or n not in strong_entries}
+    history = {}
+    inexpensive = []
+    for name, state in entries.items():
+        _cancelled(cancel)
+        if (state["kind"] != "file" or not state["inode"] or is_live_setting(name, plan.vaults)
+                or observer is not None and name in observer.leases):
+            continue
+        strong_state = strong_entries.get(name)
+        if strong_state is None or strong_state["kind"] != "file" or _key(name) in other_spellings:
+            continue
+        # A conflicting or older same-spelling record goes through normal comparison.
+        direct, back = from_portable.get(name), from_ntfs.get(name)
+        if back is not None:
+            oriented = back[1], back[0], back[2]
+            if direct is not None and direct != oriented:
+                continue
+            direct = oriented
+        if direct is None:
+            continue
+        stored_portable, stored_ntfs, digest = direct
+        version = stored_ntfs.get("content_version")
+        if (version is None or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or stored_ntfs != dict(strong_state, content_version=version)
+                or stored_portable != dict(state, content_version=None)):
+            continue
+        history[name] = FileEvidence(version, digest)
+        note = name.lower().endswith(_NOTE_SUFFIXES)
+        if state["size"] < _SMALL_ATTACHMENT or note and state["size"] <= _HISTORY_READ_BYTES:
+            inexpensive.append((not note, -state["mtime_ns"], name))
+    # Prefer recent notes within this budget. Timestamps only order optional
+    # reads; they never establish equality or choose a synchronization direction.
+    remaining = _HISTORY_READ_BYTES
+    for _, _, name in heapq.nsmallest(_HISTORY_READ_FILES, inexpensive):
+        size = entries[name]["size"]
+        if size <= remaining:
+            del history[name]
+            remaining -= size
+    return _PreviewHistory(weak, strong, history) if history else None
+
+
 def _require_manifest(expected: Mapping[str, Mapping], current: Mapping[str, Mapping], *,
                       root: str, side: str, message: str) -> None:
     """Explain the exact failed snapshot comparison without rereading or relaxing it."""
@@ -156,14 +244,17 @@ def _require_manifest(expected: Mapping[str, Mapping], current: Mapping[str, Map
         + "。这是路径或元数据变化，不代表已确认正文变化。请重新预览列出的项目。")
 
 
-def _parallel_versions(plan, side, entries, cancel, *, reviewed=False):
+def _parallel_versions(plan, side, entries, cancel, *, reviewed=False, query=None):
     """Overlap independent NTFS metadata opens on large trees with bounded outstanding work."""
     volume = plan.context[side + "_volume"]
     if os.name != "nt" or len(entries) < 256 or not volume.lower().endswith(":ntfs"):
         return {}
+    if query is None:
+        query = file_version
     scope = plan.context.get("vault_scope")
     proofs = plan.context.get(side + "_proofs", {})
     observer = plan.context.get("content_observers", {}).get(side)
+    history = plan.context.get("preview_history")
     root = getattr(plan, side)
 
     def eligible(name, state):
@@ -172,6 +263,8 @@ def _parallel_versions(plan, side, entries, cancel, *, reviewed=False):
         if not reviewed:
             return True
         proof = proofs.get(_key(name))
+        if proof is None and history is not None:
+            proof = history.expected(side, name)
         return (proof is not None and proof.version is not None and (scope is None or scope.owns(name))
                 and (observer is None or observer.digest(name, state) != proof.digest))
 
@@ -179,7 +272,7 @@ def _parallel_versions(plan, side, entries, cancel, *, reviewed=False):
         seen = []
         for name, state in batch:
             _cancelled(cancel)
-            seen.append((name, file_version(os.path.join(root, name), state, volume)))
+            seen.append((name, query(os.path.join(root, name), state, volume)))
         return seen
 
     files = ((name, state) for name, state in entries.items() if eligible(name, state))
@@ -198,21 +291,32 @@ def _check_file_content(plan, side, name, state, cancel, *, force=False, invento
     settings = plan.context.get("settings_recheck")
     if settings and name in settings.pending:
         return
-    proof = proofs.get(_key(name))
+    key = _key(name)
+    proof = proofs.get(key)
     if proof is None:
-        if inventory_only and plan.errors:
+        history = plan.context.get("preview_history")
+        expected = history.expected(side, name) if history is not None else None
+        if expected is not None:
+            # Only a live lease, strict NTFS version or fresh hash can promote history.
+            proof = expected
+        elif inventory_only and plan.errors:
             return  # A localized type conflict is already present in the read-only preview.
-        raise SyncError(f"缺少文件内容校验记录，请重新预览：{name}")
+        else:
+            raise SyncError(f"缺少文件内容校验记录，请重新预览：{name}")
     path = os.path.join(getattr(plan, side), name)
     observer = plan.context.get("content_observers", {}).get(side)
     if not force:
         if observer is not None and observer.digest(name, state) == proof.digest:
             count("live_content_hits")
+            proofs[key] = proof
             return
         if proof.version is not None:
             version = (observed_versions[name] if observed_versions is not None and name in observed_versions
                        else file_version(path, state, plan.context[side + "_volume"]))
             if version == proof.version:
+                proofs[key] = proof
+                if observer is not None:
+                    observer.remember(name, state, proof.digest, observer.leases.get(name), version)
                 return
     path = checked_child(getattr(plan, side), name)
     endpoint = "来源" if side == "source" else "目标"
@@ -226,6 +330,7 @@ def _check_file_content(plan, side, name, state, cancel, *, force=False, invento
         if observer is not None:
             observer.remember(name, state, digest, grant)
         if digest == proof.digest:
+            proofs[key] = proof
             return
     except (FileChanged, OSError) as exc:
         if (not settings or not settings.allow_pending or name not in settings.digests
@@ -252,12 +357,36 @@ def _check_inventory(plan, side, expected, observed, cancel, message, *, invento
                 checked_settings.add(name)
     _require_manifest(expected, observed, root=getattr(plan, side),
                       side="源端" if side == "source" else "目标端", message=message)
+    history = plan.context.get("preview_history")
+    observer = plan.context.get("content_observers", {}).get(side)
+    scope = plan.context.get("vault_scope")
+    if history is not None and side == history.ntfs and observer is not None and not observer.cache.disabled:
+        # Arm the verified observation before the strict version query. The
+        # desktop hint deliberately didn't open these files for data access.
+        proofs = plan.context[side + "_proofs"]
+        names = (name for name in observed if name in history.files and _key(name) not in proofs
+                 and (scope is None or scope.owns(name)))
+        for batch in batched(names, 64):
+            _cancelled(cancel)
+            observer.watch_files(getattr(plan, side), batch)
     versions = _parallel_versions(plan, side, observed, cancel, reviewed=True)
-    for name, state in observed.items():
-        _cancelled(cancel)
-        if name not in checked_settings:
-            _check_file_content(plan, side, name, state, cancel, inventory_only=inventory_only,
-                                observed_versions=versions)
+    with ExitStack() as resources:
+        read_ahead = None
+        if history is not None and side == history.portable and observer is not None and not observer.cache.disabled:
+            proofs = plan.context[side + "_proofs"]
+            candidates = [(name, state) for name, state in observed.items()
+                          if name in history.files and _key(name) not in proofs and (scope is None or scope.owns(name))]
+            if len(candidates) >= 64:
+                read_ahead = _ContentReadAhead(plan, side, candidates, observer, cancel)
+                resources.callback(read_ahead.close)
+                read_ahead.fill()
+        for name, state in observed.items():
+            _cancelled(cancel)
+            if read_ahead is not None:
+                read_ahead.take(name, state, plan.context.get("verification_progress"))
+            if name not in checked_settings:
+                _check_file_content(plan, side, name, state, cancel, inventory_only=inventory_only,
+                                    observed_versions=versions)
 
 
 def _verify_reviewed_target(plan, name, path, state, cancel):
@@ -502,9 +631,11 @@ class _ContentReadAhead:
                 rows = chain(((n, context["target_entries"][n]) for n in shared),
                              ((n, s) for n, s in target_rows if _key(n) not in source_names))
             candidates = []
+            history = context.get("preview_history")
             for name, state in rows:
                 _cancelled(cancel)
-                if (state["kind"] == "file" and (observer.names is None or name in observer.names)
+                if (state["kind"] == "file" and (history is None or name not in history.files)
+                        and (observer.names is None or name in observer.names)
                         and (deep or observer.digest(name, state) is None)
                         and not is_live_setting(name, plan.vaults)):
                     candidates.append((name, state))
@@ -984,18 +1115,19 @@ class SyncEngine:
     @scan_task("mirror")
     def analyze(self, source: str, target: str, *, deep: bool = False,
                 mode: str = SYNC_MODE_MIRROR, for_execution: bool = False, for_review: bool = False,
-                collect_agreement: bool = False, cancel: threading.Event | None = None,
+                collect_agreement: bool = False, allow_history: bool = False, cancel: threading.Event | None = None,
                 progress: ProgressCallback = None) -> SyncPlan:
         """Default and deep previews verify the end inventories. An interactive quick
         preview can bind the observed inventories for full verification when clicked.
         Realtime setup can also retain the verified digests through that verification.
         """
         return self._analyze(source, target, deep=deep, mode=mode, cancel=cancel, progress=progress,
-                             for_execution=for_execution, for_review=for_review, collect_agreement=collect_agreement)
+                             for_execution=for_execution, for_review=for_review, collect_agreement=collect_agreement,
+                             allow_history=allow_history and for_review and not (deep or for_execution or collect_agreement))
 
     def _analyze(self, source, target, *, deep=False, mode=SYNC_MODE_MIRROR,
                  cancel=None, progress=None, views=None, shared_store=None,
-                 defer_final=False, for_execution=False, for_review=False, collect_agreement=False):
+                 defer_final=False, for_execution=False, for_review=False, collect_agreement=False, allow_history=False):
         if not self._lock.acquire(blocking=False):
             raise SyncError("已有同步任务运行中。")
         plan = SyncPlan(source=str(source), target=str(target), mode=mode)
@@ -1046,7 +1178,8 @@ class SyncEngine:
             volume = {"source": 0, "target": 0}
             with _COMPARISON_BYTES.set((volume, threading.Lock())):
                 hits, content_paths = self._plan_from_manifests(plan, source_entries, target_entries,
-                    source_excluded, target_excluded, store, deep=deep, cancel=cancel, progress=progress)
+                    source_excluded, target_excluded, store, deep=deep, cancel=cancel, progress=progress,
+                    allow_history=allow_history)
             compare_end = time.perf_counter()
             _cancelled(cancel)
             if views is None:
@@ -1068,6 +1201,12 @@ class SyncEngine:
                     context["validated"] = True
                     if plan.analysis_summary:
                         plan.analysis_summary += f"，结束复核 {time.perf_counter() - compare_end:.1f} 秒"
+                if history := context.get("preview_history"):
+                    if context.get("validated"):
+                        history.mark_checked(plan)
+                    else:
+                        size = sum(source_entries[name]["size"] for name in history.files)
+                        plan.analysis_summary += f"，上次一致、正文待复核 {len(history.files):,} 个文件（{format_bytes(size)}）"
             if "settings_digests" in context:
                 _forget_pending(store, plan, {n for n, pair in context["settings_digests"].items()
                                               if pair == (None, None)})
@@ -1111,7 +1250,7 @@ class SyncEngine:
     @measured("planning")
     def _plan_from_manifests(self, plan, source_entries, target_entries,
                              source_excluded, target_excluded, store, *,
-                             deep=False, cancel=None, progress=None):
+                             deep=False, cancel=None, progress=None, allow_history=False):
         """Compare this epoch's metadata. Never grants final validation itself."""
         context = plan.context
         agreement = context.get("agreement")
@@ -1134,6 +1273,13 @@ class SyncEngine:
                 state["size"] for state in target_excluded.values()
             )
             reverse_pair = context["reverse_pair_id"]
+            if deep:
+                forward, reverse = {}, {}
+            else:
+                forward, reverse = store.records(plan.pair_id), store.records(reverse_pair)
+            history = _preview_history(plan, forward, reverse, cancel) if allow_history else None
+            if history is not None:
+                context["preview_history"] = history
             versions = {}
             endpoint_digests = {"source": {}, "target": {}}
             for side, entries in (("source", source_entries), ("target", target_entries)):
@@ -1152,8 +1298,32 @@ class SyncEngine:
                         proof = observer.evidence(name, state)
                         if proof is not None and proof.version is not None and not deep:
                             stamps[name] = proof.version
+                            if (history is not None and name in history.files
+                                    and history.files[name] != proof):
+                                del history.files[name]
                             continue
                     missing[name] = state
+                if history is not None and side == history.ntfs:
+                    probe = {name: missing[name] for name in history.files if name in missing}
+                    hints = _parallel_versions(plan, side, probe, cancel, query=preview_version_hint)
+                    for name in list(history.files):
+                        _cancelled(cancel)
+                        if name in stamps:
+                            version = stamps[name]  # Existing live evidence.
+                        elif name in hints:
+                            version = hints[name]
+                        else:
+                            version = preview_version_hint(os.path.join(root, name), missing[name], volume)
+                        if version == history.files[name].version:
+                            # A hint can select only a "verify" row below. Its
+                            # strict version is obtained independently in preflight.
+                            stamps[name] = version
+                            missing.pop(name, None)
+                        else:
+                            del history.files[name]
+                    if not history.files:
+                        history = None
+                        context.pop("preview_history")
                 if observer is not None and volume.lower().endswith(":ntfs"):
                     for names in batched(missing, 64):
                         _cancelled(cancel)
@@ -1172,10 +1342,10 @@ class SyncEngine:
                 target_by_key = {_key(n): dict(target_entries[n], content_version=v)
                                  for n, v in versions["target"].items()}
                 baseline_keys, stale = _matching_baselines(
-                    store.records(plan.pair_id), source_by_key, target_by_key,
+                    forward, source_by_key, target_by_key,
                     endpoint_digests["source"], endpoint_digests["target"])
                 reverse_keys, reverse_stale = _matching_baselines(
-                    store.records(reverse_pair), target_by_key, source_by_key,
+                    reverse, target_by_key, source_by_key,
                     endpoint_digests["target"], endpoint_digests["source"])
                 count("baseline_stale_records", len(stale) + len(reverse_stale))
                 if stale or reverse_stale:
@@ -1204,6 +1374,12 @@ class SyncEngine:
                 key = _key(relative)
                 target_name = context["target_names"].get(key, relative)
                 dst = target_entries.get(target_name)
+                if history is not None and relative in history.files:
+                    item = PlanItem("verify", relative, src["size"], "上次两端内容一致，本次快照匹配。同步前核实两端内容。")
+                    plan.items.append(item)
+                    _emit(progress, "compare", relative_path=relative, message=item.reason,
+                          completed_files=len(plan.items), total_files=total)
+                    continue
                 # Bind exact spellings and a shared parent. A directory being renamed
                 # or removed cannot carry a deferred setting along with it.
                 watch_setting = (settings_digests is not None and src["kind"] == "file"
@@ -1950,6 +2126,8 @@ class SyncEngine:
                     raise SyncError("预览中将改名或删除的目标目录现含视频，请重新分析差异。")
         revalidate_roots(context)
         context["validated"] = True
+        if history := context.get("preview_history"):
+            history.mark_checked(plan)
         if target_cache is not None:
             context["verified_target_leases"] = target_cache
         return entries
@@ -1964,7 +2142,17 @@ class SyncEngine:
                 self._check_plan_scope(plan, cancel)
                 working = _settings_execution_plan(plan, allow_pending=report_pending)
                 working.context["verification_progress"] = progress
-                target_entries = self._validate_plan(working, cancel, progress)
+                history = working.context.get("preview_history")
+                read_bytes = {"source": 0, "target": 0}
+                started = time.monotonic()
+                with (_COMPARISON_BYTES.set((read_bytes, threading.Lock())) if history else nullcontext()):
+                    target_entries = self._validate_plan(working, cancel, progress)
+                if history:
+                    plan.items = working.items
+                    plan.context["target_proofs"] = working.context["target_proofs"]
+                    plan.analysis_summary = (f"写前复核 {time.monotonic() - started:.1f} 秒"
+                                             f"（正文读取来源 {format_bytes(read_bytes['source'])}、"
+                                             f"目标 {format_bytes(read_bytes['target'])}）")
                 settings = working.context.get("settings_recheck")
                 if settings and settings.pending:
                     if not report_pending:
@@ -2048,7 +2236,7 @@ class SyncEngine:
                     self._validate_plan(plan, cancel, progress, source_cache, target_cache)
             preflight_complete = True
             write_started = time.monotonic()
-            result.skipped_files = counts["skip"]
+            result.skipped_files = counts["skip"] + counts.get("verify", 0)
             expected_targets = {_key(path): state for path, state in context["target_entries"].items()}
             self._execution_target_states = expected_targets
             if registered and not (settings and settings.pending):

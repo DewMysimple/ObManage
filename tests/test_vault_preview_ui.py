@@ -23,6 +23,50 @@ def test_exit_closes_both_pages_file_tracking_before_quitting(app, shell, monkey
     assert closed == ["mirror", "vault_backup", "quit"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows portable tracking")
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+def test_reopened_desktop_reports_unverified_content_then_retains_verified_bytes_in_tray(app, shell, monkeypatch, key):
+    from PySide6.QtGui import QCloseEvent
+    from obmanage import paths
+    window, local, disk, backup = shell
+    portable = disk if key == "mirror" else backup
+    window._show_page(key)
+    page = window if key == "mirror" else window.pages[key]
+    engine = window._mirror_engine if key == "mirror" else page._engine
+    page.set_direction("to_local")
+    (local / "note.md").unlink()  # This fixture starts with a local-only note.
+    volume = paths.volume_identity
+    monkeypatch.setattr(paths, "volume_identity", lambda path: volume(path).rsplit(":", 1)[0] + ":exfat"
+                        if Path(path) == portable else volume(path))
+    for root in local, portable:
+        (root / "keep.bin").write_bytes(b"A" * 131072)
+    page.analyze_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["skip"] == 1
+    engine.content_cache.close()
+    page.analyze_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["verify"] == 1 and page.plan.counts["skip"] == 0
+    assert "待复核" in page.status_label.text()
+    tab = next(i for i in range(page.filter_tabs.count()) if page.filter_tabs.tabText(i).startswith("待复核"))
+    page.filter_tabs.setCurrentIndex(tab)
+    page.vault_preview.open_group("")
+    detail = page.table_model if key == "mirror" else page.model
+    assert detail.index(0, 0).data() == "待复核正文"
+    (page.sync_button if key == "mirror" else page.execute_button).click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["verify"] == 0 and page.plan.counts["skip"] == 1
+    monkeypatch.setattr(window.tray, "isVisible", lambda: True)
+    window._timer.stop()
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert not event.isAccepted() and not window._exit_requested and engine.content_cache.tracking_portable_files()
+    window._show_window()
+    page.analyze_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["skip"] == 1 and "读取来源 0 B、目标 0 B" in page.plan.analysis_summary
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows file tracking across actual desktop worker exits")
 @pytest.mark.parametrize("key", ["mirror", "vault_backup"])
 @pytest.mark.parametrize("edited", [False, True])
