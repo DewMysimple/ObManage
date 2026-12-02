@@ -35,6 +35,9 @@ if os.name == "nt":
 
 
 _USN_V2_PREFIX = struct.Struct("<IHHQQq")
+_FILE_READ_ATTRIBUTES = 0x80
+READ_CONTENT_ACCESS = _FILE_READ_ATTRIBUTES | 0x0001  # FILE_READ_DATA
+REVIEW_METADATA_ACCESS = _FILE_READ_ATTRIBUTES | 0x10000  # DELETE participates in share checks
 
 
 def _journal_id(handle):
@@ -76,11 +79,16 @@ def journal_generation(root):
         _close(handle)
 
 
-def _reviewed_fd(path, sequential=False, *, attributes_only=False):
+def _reviewed_fd(path, sequential=False, *, access=READ_CONTENT_ACCESS):
     path = native(path)
     flags = 0x00200000 | (0x08000000 if sequential else 0)  # OPEN_REPARSE_POINT, SEQUENTIAL_SCAN
-    access, share = (0x80, 7) if attributes_only else (0x81, 1 | 4)
+    share = 7 if access == _FILE_READ_ATTRIBUTES else 1 | 4
     handle = _open(path, access, share, None, 3, flags, None)
+    # No delete disposition is requested. If the ACL or an existing reader
+    # denies DELETE access, the original data open still excludes writers.
+    if (access == REVIEW_METADATA_ACCESS and handle == ctypes.c_void_p(-1).value
+            and ctypes.get_last_error() in (5, 32)):
+        handle = _open(path, READ_CONTENT_ACCESS, share, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:
         error = ctypes.WinError(ctypes.get_last_error())
         error.filename = path
@@ -112,7 +120,7 @@ def _file_version(path, state, volume, *, attributes_only):
     if not volume.lower().startswith("\\\\?\\volume{") or not volume.lower().endswith(":ntfs"):
         return None
     try:
-        fd = _reviewed_fd(path, attributes_only=attributes_only)
+        fd = _reviewed_fd(path, access=_FILE_READ_ATTRIBUTES if attributes_only else REVIEW_METADATA_ACCESS)
         try:
             observed = os.fstat(fd)
             if ((observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns)

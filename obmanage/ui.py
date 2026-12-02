@@ -73,7 +73,7 @@ from .pages.common import FeaturePage, PathPicker
 from .pages.controls import DropDownCombo
 from .pages.create_vault import CreateVaultPage
 from .pages.vault_selection import CatalogPresentationCache, VaultSelection
-from .pages.vault_preview import WRITE_ACTIONS, VaultPreview, sync_groups
+from .pages.vault_preview import WRITE_ACTIONS, VaultPreview, daily_sync_option, sync_groups
 from .vault_scope import VaultScope
 from .pages.icons import action_icon
 from .pages.incremental import IncrementalPage
@@ -102,6 +102,7 @@ ACTION_NAMES = {
     "error": "无法处理",
     "defer": "待下次同步",
     "verify": "待复核",
+    "baseline": "沿用记录",
 }
 ACTION_COLORS = {
     "add": "#27735B",
@@ -122,6 +123,7 @@ FILTERS = (
     ("跳过", {"skip"}),
     ("异常", {"error"}),
     ("待复核", {"verify"}),
+    ("沿用记录", {"baseline"}),
 )
 
 
@@ -198,6 +200,8 @@ class PlanTableModel(QAbstractTableModel):
             return "待下次同步"
         if item.action == "verify":
             return "待复核正文"
+        if item.action == "baseline":
+            return "沿用记录"
         if item.action == "error":
             return "无法处理"
         verb = {"add": "新增", "mkdir": "新建文件夹", "update": "覆盖更新", "rename": "重命名"}.get(item.action, item.action)
@@ -248,7 +252,7 @@ class PlanTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             return (
                 f"{self.action_text(item)}\n"
-                f"实际修改位置：{'无' if item.action in ('skip', 'verify', 'error') else absolute_item_path(self.target_path, item.relative_path)}\n"
+                f"实际修改位置：{'无' if item.action in ('skip', 'verify', 'baseline', 'error') else absolute_item_path(self.target_path, item.relative_path)}\n"
                 f"目标位置：{absolute_item_path(self.target_path, item.relative_path)}\n"
                 f"对应来源：{absolute_item_path(self.source_path, item.relative_path)}\n"
                 f"{self.reason_text(item)}\n"
@@ -897,6 +901,8 @@ class MainWindow(QMainWindow):
         footer_layout.addLayout(progress_layout)
         actions = QHBoxLayout()
         actions.setSpacing(10)
+        self.daily_sync = daily_sync_option(self.settings.reuse_attachments)
+        actions.addWidget(self.daily_sync)
         actions.addStretch()
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setObjectName("Cancel")
@@ -1383,6 +1389,7 @@ class MainWindow(QMainWindow):
         self.source_edit.textChanged.connect(self._paths_changed)
         self.target_combo.currentTextChanged.connect(self._paths_changed)
         self.analyze_button.clicked.connect(lambda: self.analyze())
+        self.daily_sync.toggled.connect(self._daily_sync_changed)
         self.deep_button.clicked.connect(lambda: self.analyze(deep=True))
         self.sync_button.clicked.connect(self.start_sync)
         self.cancel_button.clicked.connect(self.cancel_operation)
@@ -1507,6 +1514,13 @@ class MainWindow(QMainWindow):
         self._refresh_actions()
         self._save_timer.start()
 
+    @Slot()
+    def _daily_sync_changed(self) -> None:
+        self._invalidate_plan()
+        self._set_status("手动同步方式已更改，下次按当前选择分析。")
+        self._refresh_actions()
+        self._save_timer.start()
+
     def _invalidate_plan(self) -> None:
         self.plan = None
         self._preview_request = None
@@ -1531,6 +1545,7 @@ class MainWindow(QMainWindow):
         if self._reject_unsafe_state_location():
             return False
         self.settings.set_endpoints(self.local_edit.text().strip(), self.portable_combo.currentText().strip())
+        self.settings.reuse_attachments = self.daily_sync.isChecked()
         self.settings.schedule_enabled = self.schedule_toggle.isChecked()
         self.settings.schedule_mode = self.schedule_mode.currentData()
         self.settings.interval_minutes = self.interval_spin.value()
@@ -1708,6 +1723,7 @@ class MainWindow(QMainWindow):
         source, target = self._paths()
         self.analyze_button.setEnabled(available and state_location_safe and bool(source and target))
         self.deep_button.setEnabled(available and state_location_safe and bool(source and target))
+        self.daily_sync.setEnabled(available)
         input_error = sync_input_error(source, target)
         self.sync_button.setEnabled(
             available
@@ -1825,7 +1841,7 @@ class MainWindow(QMainWindow):
         binding = self.settings.bound_vault_scope if intent is SyncIntent.SCHEDULED else None
         request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_MIRROR, intent, deep, reviewed,
                               selected, VaultScope.from_record(binding) if binding is not None else None,
-                              display_selection=display_selection)
+                              display_selection=display_selection, reuse_attachments=self.daily_sync.isChecked())
         self._preview_request = request if intent is SyncIntent.PREVIEW else None
         self._start_worker(request)
 
@@ -1983,11 +1999,14 @@ class MainWindow(QMainWindow):
             for path in plan.pending_settings:
                 self._log(f"待同步配置：{path}", level="warning")
         if not plan.has_changes:
-            if counts["verify"]:
+            if counts["verify"] or counts["baseline"]:
                 pending = f" 另有 {counts['defer']:,} 个活动配置待同步。" if counts["defer"] else ""
-                self._set_status(f"尚有 {counts['verify']:,} 个文件待复核。点击同步或完整内容校验可核实正文。{pending}")
+                detail = f"{counts['verify']:,} 个文件待复核，点击同步会核实正文。" if counts["verify"] else ""
+                if counts["baseline"]:
+                    detail += f"{counts['baseline']:,} 个文件沿用记录，可用完整内容校验核实正文。"
+                self._set_status(detail + pending)
                 self.empty_title.setText("尚未发现需要写入的变更")
-                self.empty_detail.setText("在“待复核”中查看上次一致的文件。")
+                self.empty_detail.setText(detail)
                 return
             if counts["defer"]:
                 self._set_status(f"{counts['defer']:,} 个活动配置待同步，可在保存完成后重新预览。", "warning")
@@ -2010,6 +2029,8 @@ class MainWindow(QMainWindow):
                 hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
             if counts["verify"]:
                 hint += f" 写入前会复核 {counts['verify']:,} 个上次一致的文件。"
+            if counts["baseline"]:
+                hint += f" {counts['baseline']:,} 个文件沿用记录。"
             self._set_status(f"预览已就绪。{hint}", "success")
         elif initial is not None:
             self._set_status("实时同步后仍有差异，可查看明细。", "warning")
@@ -2037,8 +2058,9 @@ class MainWindow(QMainWindow):
             if counts.get("rename") else f"使用{source_name}的内容"
         )
         self.stat_details["delete"].setText(f"{counts['delete']:,} 文件 · {counts['rmdir']:,} 文件夹")
-        self.stat_details["skip"].setText(
-            f"另有 {counts['verify']:,} 个待复核" if counts["verify"] else "内容未变化，无需复制")
+        detail = " · ".join(f"{counts[a]:,} {label}" for a, label in (("verify", "待复核"), ("baseline", "沿用记录"))
+                            if counts[a])
+        self.stat_details["skip"].setText(detail or "内容未变化，无需复制")
         self.copy_summary.setText(f"待复制  {format_bytes(size)}")
         if totals is not None:
             return
@@ -2056,7 +2078,8 @@ class MainWindow(QMainWindow):
             self.preview_title.setText(f"同步后剩余差异 · {target_name}")
             if remaining.can_execute and not remaining.has_changes and not remaining.pending_settings:
                 self.empty_title.setText("没有待同步的变更")
-                self.empty_detail.setText("本轮结束时已核对两端。可在“全部”中查看文件。")
+                self.empty_detail.setText("沿用记录的文件可用完整内容校验核实正文。" if remaining.counts["baseline"]
+                                          else "本轮结束时已核对两端。可在“全部”中查看文件。")
         else:
             self._invalidate_plan()
             self.preview_title.setText("剩余差异尚未核实")
@@ -2069,6 +2092,8 @@ class MainWindow(QMainWindow):
         )
         if getattr(result, "renamed_items", 0):
             summary += f" 重命名 {result.renamed_items:,} 项。"
+        if result.baseline_files:
+            summary += f" 另有 {result.baseline_files:,} 个文件沿用记录。"
         self.current_file.setText(summary)
         self.current_file.setToolTip(summary)
         self.speed_label.setText(f"用时 {result.duration_seconds:,.1f} 秒")

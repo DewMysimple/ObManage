@@ -10,7 +10,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes as w
 
-from .content_evidence import FileEvidence, journal_generation
+from .content_evidence import FileEvidence, READ_CONTENT_ACCESS, REVIEW_METADATA_ACCESS, journal_generation
 from .paths import identity, native
 from .scanning.metrics import count
 
@@ -149,14 +149,18 @@ class _WindowsReadCache:
             return (not self.disabled and self.notification is not None
                     and self.wait(self.notification, 0) == 258)
 
-    def watch(self, path, *, content=False):
+    def watch(self, path, *, content=False, metadata_guard=False):
         if self.disabled:
             return None
         if content:
             # An advisory break can arrive *after* a buffered write returns.
             # Denying share-write makes a writer wait for the RH handle to be
             # released. Atomic open avoids sharing violations while arming it.
-            handle = self.open_atomic(native(path), 0x81, 5, 3, ctypes.byref(self.file_parameters))
+            # DELETE access also participates in Windows share checks. For an
+            # untouched baseline this avoids opening file data (and on-access
+            # scanning). OPEN_EXISTING with no delete disposition changes nothing.
+            access = REVIEW_METADATA_ACCESS if metadata_guard else READ_CONTENT_ACCESS
+            handle = self.open_atomic(native(path), access, 5, 3, ctypes.byref(self.file_parameters))
         else:
             handle = self.create(native(path), 0x80, 7, None, 3, 0x42200000, None)
         if handle == ctypes.c_void_p(-1).value:
@@ -219,7 +223,7 @@ class SourceRecheck:
         if (os.name != "nt" or not volume.endswith(":exfat")
                 or not volume.startswith("\\\\?\\volume{") or plan.source.startswith("\\\\")):
             return None
-        skipped = {item.relative_path for item in plan.items if item.action == "skip"}
+        skipped = {item.relative_path for item in plan.items if item.action in ("skip", "baseline")}
         if not skipped or 2 * len(skipped) < sum(
                 state["kind"] == "file" for state in plan.context["source_entries"].values()):
             return None
@@ -316,17 +320,18 @@ class FileContentLeases:
             self._acquire([(relative, path)])
         return self.leases.get(relative)
 
-    def watch_files(self, root, names):
+    def watch_files(self, root, names, *, metadata_guard=False):
         if self.cache.disabled:
             return
         missing = [(name, os.path.join(root, name)) for name in names
                    if (self.names is None or name in self.names) and not self.intact(name)]
         if missing:
-            self._acquire(missing)
+            self._acquire(missing, metadata_guard=metadata_guard)
 
-    def _acquire(self, paths):
+    def _acquire(self, paths, *, metadata_guard=False):
         def request():
-            return [(name, self.cache.watch(path, content=True)) for name, path in paths]
+            return [(name, self.cache.watch(path, content=True, metadata_guard=metadata_guard))
+                    for name, path in paths]
 
         if self.issuer is None:
             granted = request()

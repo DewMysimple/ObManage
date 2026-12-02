@@ -34,6 +34,7 @@ class AppSettings:
     bound_target: str = ""
     direction: str = "to_portable"
     bound_vault_scope: dict | None = None
+    reuse_attachments: bool = False
 
     @property
     def local_path(self) -> str:
@@ -171,6 +172,7 @@ class SettingsStore:
 
     def _decode_mirror(self, raw: dict[str, Any]) -> AppSettings:
         raw = dict(raw)
+        raw["reuse_attachments"] = raw.get("reuse_attachments") is True
         known = {item.name for item in fields(AppSettings)}
         if "direction" not in raw:
             # Preserve the legacy effective source/target exactly. For the
@@ -205,6 +207,8 @@ class SettingsStore:
         settings.recent_targets = list(dict.fromkeys(settings.recent_targets))[:10]
         if type(settings.schedule_enabled) is not bool:
             raise ValueError("定时开关无效")
+        if type(settings.reuse_attachments) is not bool:
+            raise ValueError("日常同步开关无效")
         if settings.bound_vault_scope is not None:
             VaultScope.from_record(settings.bound_vault_scope)
         if settings.schedule_mode not in ("interval", "daily"):

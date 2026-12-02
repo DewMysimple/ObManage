@@ -32,6 +32,7 @@ class SyncRequest:
     selected_vaults: frozenset[str] | None = None
     scheduled_scope: VaultScope | None = None
     display_selection: frozenset[str] | None = None
+    reuse_attachments: bool = False
 
 
 def sync_input_error(source: str, target: str) -> str:
@@ -68,7 +69,7 @@ def _check_no_changes(engine, plan, cancel, progress):
         return _refresh_remaining(engine, plan, result, cancel, progress)
     if pending:
         skipped = sum(i.action == "skip" and i.relative_path not in pending for i in plan.items)
-        result = SyncResult("pending", skipped_files=skipped, pending_reasons=pending,
+        result = SyncResult("pending", skipped_files=skipped, baseline_files=plan.counts["baseline"], pending_reasons=pending,
                             selected_vaults=plan.selected_vaults)
         return _refresh_remaining(engine, plan, result, cancel, progress)
     return plan
@@ -83,7 +84,9 @@ def _refresh_remaining(engine, plan, result, cancel, progress):
         revalidate_roots(plan.context, target_root=result.target_root)
         if progress:
             progress(Progress("refresh", "正在核对同步后的剩余差异"))
+        daily = bool(plan.context.get("reuse_attachments")) and result.status in ("success", "pending")
         current = engine.analyze(plan.source, plan.target, mode=plan.mode, for_review=True,
+                                 allow_history=daily, reuse_attachments=daily,
                                  cancel=cancel, progress=progress)
         revalidate_roots(plan.context, target_root=result.target_root)
         if current.can_select_vaults and (
@@ -126,11 +129,15 @@ def run_sync(
         # An already reviewed write goes directly to the gate just before execution.
         require_recovery_clear(engine.state_dir)
     if plan is None:
+        daily = (request.reuse_attachments and not request.deep and request.display_selection is None
+                 and request.intent in (SyncIntent.PREVIEW, SyncIntent.MANUAL))
+        review = request.intent is SyncIntent.PREVIEW or daily
         plan = engine.analyze(request.source, request.target, deep=request.deep, mode=request.mode,
-                              for_execution=request.intent is not SyncIntent.PREVIEW,
-                              for_review=request.intent is SyncIntent.PREVIEW,
-                              allow_history=request.intent is SyncIntent.PREVIEW and request.display_selection is None,
+                              for_execution=not review, for_review=review,
+                              allow_history=review and request.display_selection is None, reuse_attachments=daily,
                               cancel=cancel, progress=progress)
+        if daily and request.intent is SyncIntent.MANUAL and plan.can_execute and not plan.has_changes:
+            return _check_no_changes(engine, plan, cancel, progress)
         if request.scheduled_scope is not None and plan.can_select_vaults:
             scope = request.scheduled_scope
             plan = engine.select_vaults(plan, scope.selected, bound_layout=scope.layout)
@@ -138,7 +145,8 @@ def run_sync(
                 return _check_no_changes(engine, plan, cancel, progress)
     else:
         if (request.intent is not SyncIntent.MANUAL or request.deep or plan.mode != request.mode
-                or not engine.prepared(plan) or not plan.can_execute):
+                or not engine.prepared(plan) or not plan.can_execute
+                or not request.reuse_attachments and plan.context.get("reuse_attachments")):
             raise SyncError("预览与本轮同步不匹配，请重新预览变更。")
         # For the same two paths, preflight already checks live volumes, roots and link
         # boundaries. Aliases need resolution, and an empty-source prompt needs its own binding.
@@ -206,5 +214,7 @@ def confirmation_text(request: SyncRequest, plan: SyncPlan, *, counts=None,
         summary = f"{warning}\n\n{summary}"
     if counts.get("defer"):
         summary += f"\n{counts['defer']:,} 个活动配置及本轮删除留待下次同步。"
+    if counts.get("baseline"):
+        summary += f"\n{counts['baseline']:,} 个文件沿用上次记录。完整内容校验可检查这些文件的正文。"
     details = f"来源 · {request.source_name}\n{plan.source}\n\n目标 · {request.target_name}\n{plan.target}"
     return title, summary, details, approve

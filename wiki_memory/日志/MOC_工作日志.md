@@ -15,6 +15,7 @@ supersedes: null
 
 | 时间 | 类型 | 目标 | 状态 | 主题 | 日志 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-02 | feature | - | archived | restart-daily-mirror-sync | [重启后按变更同步笔记](./2026-12-02-重启后按变更同步笔记.md) |
 | 2026-12-02 | bug | - | archived | cold-restart-preview | [重启后快速预览与内容复核](./2026-12-02-重启后快速预览与内容复核.md) |
 | 2026-12-01 | bug | - | archived | mirror-desktop-worker-oplock-lifetime | [带回本机实盘与桌面复核提速](./2026-12-01-带回本机实盘与桌面复核提速.md) |
 | 2026-12-01 | maintenance | - | archived | mirror-session-content-reuse-performance | [小批量镜像同步读盘提速](./2026-12-01-小批量镜像同步读盘提速.md) |

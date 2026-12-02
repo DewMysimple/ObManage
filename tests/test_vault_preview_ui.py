@@ -25,7 +25,7 @@ def test_exit_closes_both_pages_file_tracking_before_quitting(app, shell, monkey
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows portable tracking")
 @pytest.mark.parametrize("key", ["mirror", "vault_backup"])
-def test_reopened_desktop_reports_unverified_content_then_retains_verified_bytes_in_tray(app, shell, monkeypatch, key):
+def test_reopened_desktop_keeps_baseline_separate_from_verified_notes_in_tray(app, shell, monkeypatch, key):
     from PySide6.QtGui import QCloseEvent
     from obmanage import paths
     window, local, disk, backup = shell
@@ -34,28 +34,33 @@ def test_reopened_desktop_reports_unverified_content_then_retains_verified_bytes
     page = window if key == "mirror" else window.pages[key]
     engine = window._mirror_engine if key == "mirror" else page._engine
     page.set_direction("to_local")
+    page.daily_sync.setChecked(True)
+    assert window._persist()
+    saved = SettingsStore(window.state_dir).load_document()
+    assert (saved.mirror.reuse_attachments if key == "mirror" else saved.feature(key)["reuse_attachments"])
     (local / "note.md").unlink()  # This fixture starts with a local-only note.
     volume = paths.volume_identity
     monkeypatch.setattr(paths, "volume_identity", lambda path: volume(path).rsplit(":", 1)[0] + ":exfat"
                         if Path(path) == portable else volume(path))
     for root in local, portable:
         (root / "keep.bin").write_bytes(b"A" * 131072)
+        (root / "keep.md").write_bytes(b"checked")
     page.analyze_button.click()
     pump_until(app, lambda: not window.busy)
-    assert page.plan.counts["skip"] == 1
+    assert page.plan.counts["skip"] == 2
     engine.content_cache.close()
     page.analyze_button.click()
     pump_until(app, lambda: not window.busy)
-    assert page.plan.counts["verify"] == 1 and page.plan.counts["skip"] == 0
-    assert "待复核" in page.status_label.text()
-    tab = next(i for i in range(page.filter_tabs.count()) if page.filter_tabs.tabText(i).startswith("待复核"))
+    assert page.plan.counts["baseline"] == page.plan.counts["skip"] == 1
+    assert "沿用记录" in page.status_label.text()
+    tab = next(i for i in range(page.filter_tabs.count()) if page.filter_tabs.tabText(i).startswith("沿用记录"))
     page.filter_tabs.setCurrentIndex(tab)
     page.vault_preview.open_group("")
     detail = page.table_model if key == "mirror" else page.model
-    assert detail.index(0, 0).data() == "待复核正文"
+    assert detail.index(0, 0).data() == "沿用记录"
     (page.sync_button if key == "mirror" else page.execute_button).click()
     pump_until(app, lambda: not window.busy)
-    assert page.plan.counts["verify"] == 0 and page.plan.counts["skip"] == 1
+    assert not page.plan.counts["verify"] and page.plan.counts["baseline"] == page.plan.counts["skip"] == 1
     monkeypatch.setattr(window.tray, "isVisible", lambda: True)
     window._timer.stop()
     event = QCloseEvent()
@@ -64,7 +69,16 @@ def test_reopened_desktop_reports_unverified_content_then_retains_verified_bytes
     window._show_window()
     page.analyze_button.click()
     pump_until(app, lambda: not window.busy)
-    assert page.plan.counts["skip"] == 1 and "读取来源 0 B、目标 0 B" in page.plan.analysis_summary
+    assert page.plan.counts["baseline"] == page.plan.counts["skip"] == 1
+    assert "读取来源 0 B、目标 0 B" in page.plan.analysis_summary
+    page.daily_sync.setChecked(False)
+    assert page.plan is None and page._reviewed_plan is None
+    page.analyze_button.click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["verify"] == 1 and not page.plan.counts["baseline"]
+    (page.sync_button if key == "mirror" else page.execute_button).click()
+    pump_until(app, lambda: not window.busy)
+    assert page.plan.counts["skip"] == 2 and not page.plan.counts["verify"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file tracking across actual desktop worker exits")

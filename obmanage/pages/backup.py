@@ -41,7 +41,7 @@ from ..sync_workflow import (
 )
 from ..tasking import ConfirmableOperation, TaskConfirmation
 from .common import FeaturePage, PathPicker, format_bytes, panel
-from .vault_preview import VaultPreview, sync_groups
+from .vault_preview import VaultPreview, daily_sync_option, sync_groups
 
 
 BACKUP_FILTERS = (
@@ -54,6 +54,7 @@ BACKUP_FILTERS = (
     ("跳过", {"skip"}),
     ("异常", {"error"}),
     ("待复核", {"verify"}),
+    ("沿用记录", {"baseline"}),
 )
 
 _ACTION_COLORS = {
@@ -144,6 +145,8 @@ class BackupPlanTableModel(QAbstractTableModel):
             return "跳过 · 无需修改"
         if item.action == "verify":
             return "待复核正文"
+        if item.action == "baseline":
+            return "沿用记录"
         if item.action == "error":
             return "无法处理"
         if item.action == "defer":
@@ -411,6 +414,8 @@ class VaultBackupPage(FeaturePage):
         self.body.setStretch(2, 1)
 
         actions = QHBoxLayout()
+        self.daily_sync = daily_sync_option(settings.get("reuse_attachments") is True)
+        actions.addWidget(self.daily_sync)
         actions.addStretch()
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setObjectName("Cancel")
@@ -436,6 +441,7 @@ class VaultBackupPage(FeaturePage):
             lambda *_: self.refresh_actions()
         )
         self.analyze_button.clicked.connect(lambda: self._start_analyze(False))
+        self.daily_sync.toggled.connect(self._daily_sync_changed)
         self.deep_button.clicked.connect(lambda: self._start_analyze(True))
         self.execute_button.clicked.connect(self._start_execute)
         self.cancel_button.clicked.connect(self.cancel_requested)
@@ -449,6 +455,7 @@ class VaultBackupPage(FeaturePage):
             "local_path": self.local_picker.value,
             "portable_path": self.portable_picker.value,
             "direction": self.direction,
+            "reuse_attachments": self.daily_sync.isChecked(),
         }
 
     def repository_paths(self) -> tuple[str, ...]:
@@ -506,6 +513,11 @@ class VaultBackupPage(FeaturePage):
         self.preview_title.setText(f"非视频差异预览 · 仅修改{target_name}")
         self.execute_button.setText(f"同步到{target_name}")
         self.model.set_context(source, target, source_name, target_name)
+
+    @Slot()
+    def _daily_sync_changed(self) -> None:
+        self._invalidate_plan("手动同步方式已更改，下次按当前选择分析。")
+        self.settings_changed.emit()
 
     @Slot()
     def _inputs_changed(self, *_: Any) -> None:
@@ -597,7 +609,7 @@ class VaultBackupPage(FeaturePage):
         engine = self._engine
         source_name, target_name = self._endpoint_names()
         request = SyncRequest(source, target, source_name, target_name, SYNC_MODE_NO_VIDEO, intent, deep, reviewed,
-                              selected, display_selection=display_selection)
+                              selected, display_selection=display_selection, reuse_attachments=self.daily_sync.isChecked())
 
         def operation(cancel, progress, confirm=None):
             def approve(plan):
@@ -671,11 +683,14 @@ class VaultBackupPage(FeaturePage):
             detail = plan.errors[0] if plan.errors else "存在无法安全处理的路径。"
             hint = "可取消勾选异常仓库，再备份其他仓库。" if plan.can_select_vaults else "本轮无法备份。"
             self.set_status(f"{hint} {detail}", "error")
-        elif not plan.has_changes and counts["verify"]:
+        elif not plan.has_changes and (counts["verify"] or counts["baseline"]):
             pending = f" 另有 {counts['defer']:,} 个活动配置待备份。" if counts["defer"] else ""
-            self.set_status(f"尚有 {counts['verify']:,} 个非视频文件待复核。点击同步或完整校验非视频内容可核实正文。{pending}")
+            detail = f"{counts['verify']:,} 个非视频文件待复核，点击同步会核实正文。" if counts["verify"] else ""
+            if counts["baseline"]:
+                detail += f"{counts['baseline']:,} 个文件沿用记录，可用完整校验非视频内容核实正文。"
+            self.set_status(detail + pending)
             self.empty_title.setText("尚未发现需要写入的变更")
-            self.empty_detail.setText("在“待复核”中查看上次一致的非视频文件。")
+            self.empty_detail.setText(detail)
         elif not plan.has_changes and counts["defer"]:
             self.set_status(f"{counts['defer']:,} 个活动配置待备份，可在保存完成后重新预览。", "warning")
         elif not plan.has_changes:
@@ -692,6 +707,8 @@ class VaultBackupPage(FeaturePage):
                 hint += f" {counts['defer']:,} 个活动配置及删除留待下次同步。"
             if counts["verify"]:
                 hint += f" 写入前会复核 {counts['verify']:,} 个上次一致的文件。"
+            if counts["baseline"]:
+                hint += f" {counts['baseline']:,} 个文件沿用记录。"
             self.set_status(f"已排除 {counts['exclude']:,} 个视频。{hint}", "success")
         self.message_logged.emit(
             f"无视频备份分析完成：新增 {counts['add']} 文件 / {counts['mkdir']} 文件夹，"
@@ -738,7 +755,8 @@ class VaultBackupPage(FeaturePage):
             self.preview_title.setText(f"同步后剩余非视频差异 · {target_name}")
             if remaining.can_execute and not remaining.has_changes and not remaining.pending_settings:
                 self.empty_title.setText("没有待同步的非视频变更")
-                self.empty_detail.setText("本轮结束时已核对两端。可在“排除视频”中查看保留项。")
+                self.empty_detail.setText("沿用记录的文件可用完整校验非视频内容核实正文。" if remaining.counts["baseline"]
+                                          else "本轮结束时已核对两端。可在“排除视频”中查看保留项。")
         else:
             self._invalidate_plan("剩余差异尚未核实。")
             self.preview_title.setText("剩余非视频差异尚未核实")
@@ -750,6 +768,8 @@ class VaultBackupPage(FeaturePage):
         )
         if result.renamed_items:
             summary += f"，重命名 {result.renamed_items:,} 项"
+        if result.baseline_files:
+            summary += f"，另有 {result.baseline_files:,} 个文件沿用记录"
         if result.status == "success":
             self.set_status(
                 f"仓库备份完成：{target_name}{summary}；所有视频保持原样。",
@@ -827,6 +847,7 @@ class VaultBackupPage(FeaturePage):
         if not hasattr(self, "local_picker"):
             return
         available = not self._global_busy and not self._task_active
+        self.daily_sync.setEnabled(available)
         self.local_picker.set_controls_enabled(available)
         self.portable_picker.set_controls_enabled(available)
         self.to_local_button.setEnabled(available)

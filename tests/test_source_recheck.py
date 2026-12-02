@@ -51,7 +51,8 @@ def test_break_is_visible_while_completion_collector_is_delayed(tmp_path, monkey
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file sharing and oplocks")
-def test_content_writer_waits_until_its_cached_proof_is_invalid(tmp_path, monkeypatch):
+@pytest.mark.parametrize("metadata_guard", [False, True])
+def test_content_writer_waits_until_its_cached_proof_is_invalid(tmp_path, monkeypatch, metadata_guard):
     path = tmp_path / "note.md"
     path.write_bytes(b"old")
     release = Event()
@@ -65,7 +66,7 @@ def test_content_writer_waits_until_its_cached_proof_is_invalid(tmp_path, monkey
     cache = _WindowsReadCache(individual_files=True)
     writer = Thread(target=path.write_bytes, args=(b"new",))
     try:
-        grant = cache.watch(str(path), content=True)
+        grant = cache.watch(str(path), content=True, metadata_guard=metadata_guard)
         assert grant is not None and grant.intact
         writer.start()
         assert cache.wait(grant.io.event, 3000) == 0
@@ -76,6 +77,36 @@ def test_content_writer_waits_until_its_cached_proof_is_invalid(tmp_path, monkey
         if writer.ident is not None:
             writer.join(3)
     assert not writer.is_alive() and path.read_bytes() == b"new"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shared delete and writable sections")
+def test_version_probe_avoids_data_access_and_rejects_writable_mappings(tmp_path, monkeypatch):
+    import mmap
+    from obmanage import content_evidence
+    from obmanage.paths import snapshot
+
+    path = tmp_path / "asset"
+    path.write_bytes(b"abc")
+    state, volume = snapshot(path), volume_identity(path)
+    opens = []
+    original = content_evidence._open
+    def capture(path, access, *args):
+        opens.append(access)
+        return original(path, access, *args)
+    monkeypatch.setattr(content_evidence, "_open", capture)
+    version = content_evidence.file_version(path, state, volume)
+    assert version and opens == [content_evidence.REVIEW_METADATA_ACCESS]
+    # A read-only open which denies shared delete still allows the strict data fallback.
+    with path.open("rb"):
+        opens.clear()
+        assert content_evidence.file_version(path, state, volume) == version
+        assert opens == [content_evidence.REVIEW_METADATA_ACCESS, content_evidence.READ_CONTENT_ACCESS]
+    with path.open("r+b") as writer:
+        mapped = mmap.mmap(writer.fileno(), 0, access=mmap.ACCESS_WRITE)
+    try:
+        assert content_evidence.file_version(path, state, volume) is None
+    finally:
+        mapped.close()
 
 
 @pytest.fixture

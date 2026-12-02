@@ -77,7 +77,8 @@ class SyncPlan:
 
     @property
     def counts(self) -> dict[str, int]:
-        counts = dict.fromkeys(("add", "update", "rename", "delete", "skip", "exclude", "mkdir", "rmdir", "error", "defer", "verify"), 0)
+        counts = dict.fromkeys(("add", "update", "rename", "delete", "skip", "exclude", "mkdir", "rmdir",
+                                "error", "defer", "verify", "baseline"), 0)
         counts.update(Counter(item.action for item in self.items))
         return counts
 
@@ -91,7 +92,7 @@ class SyncPlan:
 
     @property
     def has_changes(self) -> bool:
-        return any(item.action not in ("skip", "exclude", "error", "defer", "verify") for item in self.items)
+        return any(item.action not in ("skip", "exclude", "error", "defer", "verify", "baseline") for item in self.items)
 
     @property
     def can_execute(self) -> bool:
@@ -137,6 +138,7 @@ class SyncResult:
     selected_vaults: frozenset[str] | None = None
     deleted_paths: list[str] = field(default_factory=list, repr=False)
     timing_summary: str = ""
+    baseline_files: int = 0
 
     def deletion_log(self, target):
         for index in range(0, len(self.deleted_paths), 24):

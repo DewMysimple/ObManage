@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, Signal
-from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QStackedWidget,
+from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QStackedWidget,
                                QStyledItemDelegate, QTableView, QVBoxLayout, QWidget)
 
 from .common import format_bytes
@@ -15,9 +15,18 @@ from ..vault_scope import VaultScope, path_key
 
 _ACTIONS = (("新增", ("add", "mkdir")), ("更新", ("update", "rename")),
             ("删除", ("delete", "rmdir")), ("打包", ("archive",)), ("目录", ("directory",)),
-            ("跳过", ("skip",)), ("排除", ("exclude",)), ("待同步", ("defer",)), ("待复核", ("verify",)),
+            ("跳过", ("skip",)), ("沿用记录", ("baseline",)), ("排除", ("exclude",)),
+            ("待同步", ("defer",)), ("待复核", ("verify",)),
             ("异常", ("error",)))
 WRITE_ACTIONS = {"add", "mkdir", "update", "rename", "delete", "rmdir"}
+
+
+def daily_sync_option(enabled: bool) -> QCheckBox:
+    option = QCheckBox("日常同步（沿用未变附件）")
+    option.setChecked(enabled)
+    option.setToolTip("记住本页选择。笔记与写入项逐项核实。移动盘附件在程序关闭期间改写后又还原大小和时间，"
+                      "需用完整内容校验发现。关闭此选项会在同步前核实所有选中文件。")
+    return option
 
 
 @dataclass
@@ -261,7 +270,7 @@ class VaultPreview(QWidget):
 
     def can_sync(self, layout=None):
         counts, _ = self.totals(layout)
-        return not counts["error"] and (counts["verify"] > 0 or any(counts[a] for a in WRITE_ACTIONS))
+        return not counts["error"] and any(counts[a] for a in WRITE_ACTIONS | {"verify", "baseline"})
 
     def totals(self, layout=None):
         counts, size = Counter(), 0

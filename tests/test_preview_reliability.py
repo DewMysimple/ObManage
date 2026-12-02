@@ -180,6 +180,7 @@ def test_cold_preview_checks_notes_and_resolves_attachment_history_before_writin
         tmp_path, tracked_disk, mode, reverse):
     disk, hashed = tracked_disk
     first, req, src, dst = endpoints(tmp_path, mode, reverse)
+    req = replace(req, reuse_attachments=False)
     data = b"A" * (128 * 1024)
     for root in (src, dst):
         for name in ("note.md", "view.canvas", "settings.json", "large.bin", "short.bin", "movie.mp4"):
@@ -224,6 +225,7 @@ def test_unobserved_attachment_never_authorizes_skipping_hidden_edits(tmp_path, 
                                                                      actual_writes, changed):
     disk, hashed = tracked_disk
     first, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=False)
     data = b"A" * 131072
     for root in (src, dst):
         (root / "attachment").write_bytes(data)
@@ -252,6 +254,175 @@ def test_unobserved_attachment_never_authorizes_skipping_hidden_edits(tmp_path, 
         else:
             assert result.counts["skip"] == 1 and not result.counts["verify"] and engine.prepared(result)
         assert disk / "attachment" in hashed
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("mode", ["mirror", "no_video"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_daily_sync_after_exit_copies_notes_without_reading_unchanged_assets(
+        tmp_path, tracked_disk, mode, reverse, direct):
+    disk, hashed = tracked_disk
+    first, req, src, dst = endpoints(tmp_path, mode, reverse)
+    req = replace(req, reuse_attachments=True)
+    for root in (src, dst):
+        (root / "asset.bin").write_bytes(b"A" * 131072)
+        (root / "clip.mp4").write_bytes(b"V" * 131072)
+        (root / "edit.md").write_bytes(b"before")
+    assert first.analyze(str(dst), str(src), mode=mode).can_execute
+    first.content_cache.close()
+    (src / "edit.md").write_bytes(b"after")
+    (src / "new.md").write_bytes(b"new")
+    (dst / "obsolete.md").write_bytes(b"old")
+    retained = {"asset.bin"} if mode == "no_video" else {"asset.bin", "clip.mp4"}
+    again = mirror.SyncEngine(first.state_dir)
+    try:
+        hashed.clear()
+        plan = None if direct else run_sync(again, req, Event(), None)
+        approvals = []
+        def approve(review):
+            approvals.append(review.counts["baseline"])
+            return True
+        result = run_sync(again, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan),
+                          Event(), None, confirm=approve)
+        assert approvals == ([len(retained)] if direct else [])
+        assert result.status == "success" and (result.copied_files, result.deleted_files) == (2, 1), result.errors
+        assert result.baseline_files == len(retained) and result.skipped_files == 0
+        assert {i.relative_path for i in result.remaining_plan.items if i.action == "baseline"} == retained
+        assert result.remaining_plan.counts["skip"] == 2 and not result.remaining_plan.has_changes
+        assert not any(p.name in retained for p in hashed)
+        assert dst / "obsolete.md" in hashed and (dst / "edit.md").read_bytes() == b"after"
+        assert (dst / "new.md").read_bytes() == b"new"
+        assert not (dst / "obsolete.md").exists()
+        assert (disk / "asset.bin").read_bytes() == b"A" * 131072
+    finally:
+        again.content_cache.close()
+
+
+@pytest.mark.parametrize("change", ["asset_after_preview", "note_while_closed", "guard_denied", "device_removal"])
+def test_daily_preflight_detects_changes_before_writing(tmp_path, tracked_disk, monkeypatch, change):
+    disk, _ = tracked_disk
+    first, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=True)
+    monkeypatch.setattr(mirror, "_HISTORY_READ_FILES", 0)
+    for root in (src, dst):
+        for name in ("note.md", "asset.bin"):
+            (root / name).write_bytes(b"same")
+    assert run_sync(first, req, Event(), None).can_execute
+    first.content_cache.close()
+    (src / "new").write_bytes(b"new")
+    (dst / "old").write_bytes(b"keep")
+    changed = "note.md" if change == "note_while_closed" else "asset.bin"
+    if change in ("note_while_closed", "guard_denied"):
+        edit_preserving_times(disk / changed, b"edit")
+    if change == "guard_denied":
+        watch = mirror.FileContentLeases.watch_files
+        def without_guard(observer, root, names, *, metadata_guard=False):
+            if not metadata_guard:
+                watch(observer, root, names)
+        monkeypatch.setattr(mirror.FileContentLeases, "watch_files", without_guard)
+    engine = mirror.SyncEngine(first.state_dir)
+    try:
+        plan = run_sync(engine, req, Event(), None)
+        assert plan.counts["baseline"] == int(change != "guard_denied")
+        assert plan.counts["verify"] >= 1
+        if change == "device_removal":
+            plan.context["content_observers"]["target"].cache.disable()
+        if change in ("asset_after_preview", "device_removal"):
+            edit_preserving_times(disk / changed, b"edit")
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None)
+        assert result.status == "failed" and result.preflight_failed and result.copied_files == result.deleted_files == 0
+        assert (dst / "old").exists() and not (dst / "new").exists()
+        assert (disk / changed).read_bytes() == b"edit"
+        assert (changed, "update") in {(i.relative_path, i.action) for i in result.remaining_plan.items}
+    finally:
+        engine.content_cache.close()
+
+
+def test_daily_noop_leaves_offline_attachment_unverified_until_full_check(tmp_path, tracked_disk):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=True)
+    data = b"A" * 131072
+    try:
+        for root in (src, dst):
+            (root / "asset").write_bytes(data)
+        baseline = run_sync(engine, req, Event(), None)
+        engine.content_cache.close()
+        edit_preserving_times(disk / "asset", data[:-1] + b"B")
+        hashed.clear()
+        direct = run_sync(engine, replace(req, intent=SyncIntent.MANUAL), Event(), None,
+                          confirm=lambda _: pytest.fail("no writes to confirm"))
+        assert direct.counts["baseline"] == 1 and not direct.counts["skip"]
+        assert "asset" not in direct.context["target_proofs"] and disk / "asset" not in hashed
+        observed = direct.context["content_observers"]["target"]
+        assert observed.evidence("asset", snapshot(disk / "asset")) is None
+        store = BaselineStore(engine.state_dir)
+        try:
+            assert store.records(baseline.pair_id)["asset"][2] == hashlib.sha256(data).hexdigest()
+        finally:
+            store.close()
+        realtime = engine.analyze(str(src), str(dst), for_review=True, collect_agreement=True,
+                                  allow_history=True, reuse_attachments=True)
+        assert realtime.counts["update"] == 1 and not realtime.context["agreement"].digests
+        hashed.clear()
+        checked = run_sync(engine, replace(req, deep=True), Event(), None)
+        assert checked.counts["update"] == 1 and not checked.counts["baseline"]
+        assert all(root / "asset" in hashed for root in (src, dst))
+        assert run_sync(engine, req, Event(), None).counts["update"] == 1
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retained_attachment_changed_during_copy_stops_remaining_deletion(tmp_path, tracked_disk, reverse):
+    disk, _ = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path, reverse=reverse)
+    req = replace(req, reuse_attachments=True)
+    data = b"A" * 131072
+    try:
+        for root in (src, dst):
+            (root / "asset").write_bytes(data)
+            (root / "quiet").write_bytes(data)
+        assert run_sync(engine, req, Event(), None).counts["skip"] == 2
+        engine.content_cache.close()
+        (src / "new").write_bytes(b"new")
+        (dst / "old").write_bytes(b"keep")
+        plan = run_sync(engine, req, Event(), None)
+        assert plan.counts["baseline"] == 2
+        def during_copy(event):
+            if event.phase == "copied":
+                edit_preserving_times(disk / "asset", data[:-1] + b"B")
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), during_copy)
+        assert result.status == "failed" and result.copied_files == 1 and not result.deleted_files
+        assert (dst / "old").read_bytes() == b"keep" and result.remaining_plan.counts["update"] == 1
+    finally:
+        engine.content_cache.close()
+
+
+def test_partial_daily_sync_keeps_baseline_during_whole_tree_display_refresh(tmp_path, tracked_disk):
+    disk, hashed = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=True)
+    data = b"A" * 131072
+    try:
+        for root in (src, dst):
+            for group in ("one", "two"):
+                (root / group / ".obsidian").mkdir(parents=True)
+                (root / group / "asset").write_bytes(data)
+        assert run_sync(engine, req, Event(), None).counts["skip"] == 2
+        engine.content_cache.close()
+        for group in ("one", "two"):
+            (src / group / "new.md").write_bytes(b"new")
+        plan = run_sync(engine, req, Event(), None)
+        hashed.clear()
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan,
+                                         selected_vaults=frozenset({"one"})), Event(), None)
+        assert result.status == "success" and result.copied_files == result.baseline_files == 1
+        assert result.remaining_plan.counts["baseline"] == 2 and result.remaining_plan.counts["add"] == 1
+        assert (disk / "one/new.md").exists() and not (disk / "two/new.md").exists()
+        assert not any(path.name == "asset" for path in hashed)
     finally:
         engine.content_cache.close()
 
@@ -308,6 +479,7 @@ def test_cold_read_budget_advances_and_always_checks_changed_paths(tmp_path, tra
 def test_ntfs_metadata_hint_cannot_certify_bytes(tmp_path, tracked_disk, monkeypatch, open_writer):
     disk, _ = tracked_disk
     engine, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=True)
     data = b"A" * 131072
     for root in (src, dst):
         (root / "asset").write_bytes(data)
@@ -321,7 +493,7 @@ def test_ntfs_metadata_hint_cannot_certify_bytes(tmp_path, tracked_disk, monkeyp
             monkeypatch.setattr(mirror, "preview_version_hint", lambda *args: old_version)
             with (src / "asset").open("r+b", buffering=0) as stream:
                 quick = run_sync(engine, req, Event(), None)
-                assert quick.counts["verify"] == 1 and "asset" not in quick.context["source_proofs"]
+                assert quick.counts["baseline"] == 1 and "asset" not in quick.context["source_proofs"]
                 stream.write(b"B")
                 result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=quick), Event(), None)
                 assert result.preflight_failed and not result.deleted_files
@@ -339,6 +511,7 @@ def test_history_preflight_reads_each_large_file_once_and_stops_before_delete(
         tmp_path, tracked_disk, monkeypatch, cancelled):
     disk, hashed = tracked_disk
     engine, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=False)
     for i in range(68):
         for root in (src, dst):
             (root / f"{i}.bin").write_bytes(b"A" * 65536)
@@ -371,6 +544,7 @@ def test_history_preflight_reads_each_large_file_once_and_stops_before_delete(
 def test_scoped_history_never_reads_or_updates_unselected_vault(tmp_path, tracked_disk, reverse):
     disk, hashed = tracked_disk
     engine, req, src, dst = endpoints(tmp_path, reverse=reverse)
+    req = replace(req, reuse_attachments=False)
     data = b"A" * 131072
     for root in (src, dst):
         for name in ("one", "two"):
