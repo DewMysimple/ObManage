@@ -6,10 +6,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QVBoxLayout
 
-from .models import Progress, SyncCancelled
+from .models import Progress, SyncCancelled, SyncStage
 from .scanning.metrics import current, scan_task, outcome
 
 
@@ -103,6 +103,49 @@ class ConfirmationDialog(QDialog):
         return self.review.selection
 
 
+class MirrorProgressRelay(QObject):
+    """At most one GUI wakeup and one latest snapshot, even while the UI is busy."""
+
+    wake = Signal()
+
+    def __init__(self, worker):
+        super().__init__(worker)
+        self.deliver = worker.progress.emit
+        self.lock = threading.Lock()
+        self.latest = None
+        self.queued = self.cooling = False
+        self.group = None
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self.drain)
+        self.wake.connect(self.drain)
+
+    def offer(self, event):
+        # A tiny file can rotate through all three transfer steps in microseconds.
+        group = ("transfer" if event.stage in (SyncStage.COPY, SyncStage.VERIFY, SyncStage.PUBLISH)
+                 else (event.stage, event.side))
+        with self.lock:
+            self.latest = event
+            urgent = self.group != group or event.phase in ("done", "error", "cancelled")
+            self.group = group
+            if self.queued or self.cooling and not urgent:
+                return
+            self.queued = True
+        self.wake.emit()
+
+    @Slot()
+    def drain(self):
+        with self.lock:
+            event, self.latest = self.latest, None
+            self.queued = False
+            self.cooling = event is not None
+        if event is not None:
+            self.deliver(event)
+            # A fast file followed by a blocking OS call still has a trailing refresh.
+            self.timer.start()
+
+
 class FeatureWorker(QThread):
     """Run a feature service off the GUI thread and retain QThread ownership rules."""
 
@@ -122,6 +165,7 @@ class FeatureWorker(QThread):
         self._cancel_requested_at = None
         self._last_progress: float | None = None
         self._last_phase = ""
+        self._mirror_progress = MirrorProgressRelay(self)
 
     def request_cancel(self) -> None:
         if self._cancel_requested_at is None:
@@ -129,6 +173,9 @@ class FeatureWorker(QThread):
         self.cancel_event.set()
 
     def _progress(self, event: Progress) -> None:
+        if getattr(event, "activity", None) is not None:
+            self._mirror_progress.offer(event)
+            return
         now = time.monotonic()
         immediate = event.phase in {
             "done", "error", "closing-sessions", "final-analysis", "recovering-deployment", "restoring-sessions",

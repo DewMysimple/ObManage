@@ -22,10 +22,15 @@ WRITE_ACTIONS = {"add", "mkdir", "update", "rename", "delete", "rmdir"}
 
 
 def daily_sync_option(enabled: bool) -> QCheckBox:
-    option = QCheckBox("日常同步（沿用未变附件）")
+    option = QCheckBox("日常同步（推荐）")
+    def label(checked):
+        option.setText("日常同步（推荐）" if checked else "日常同步（当前为严格核验）")
+    option.toggled.connect(label)
     option.setChecked(enabled)
-    option.setToolTip("记住本页选择。笔记与写入项逐项核实。移动盘附件在程序关闭期间改写后又还原大小和时间，"
-                      "需用完整内容校验发现。关闭此选项会在同步前核实所有选中文件。")
+    label(enabled)
+    option.setToolTip("勾选日常同步可沿用有记录且持续跟踪的未变附件。笔记、变化项和缺少证据的文件仍会核实。"
+                      "取消勾选即使用严格核验，读盘量可能增加。两页分别记住选择。"
+                      "完整内容校验会重读两端，也能发现程序关闭期间改写后还原大小和时间的附件。")
     return option
 
 

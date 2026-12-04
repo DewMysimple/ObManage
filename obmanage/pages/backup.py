@@ -41,6 +41,7 @@ from ..sync_workflow import (
 )
 from ..tasking import ConfirmableOperation, TaskConfirmation
 from .common import FeaturePage, PathPicker, format_bytes, panel
+from .sync_status import ByteRate, path_label, show_progress
 from .vault_preview import VaultPreview, daily_sync_option, sync_groups
 
 
@@ -172,7 +173,7 @@ class BackupPlanTableModel(QAbstractTableModel):
                 return _absolute_path(self.target, item.relative_path)
             if index.column() == self.SIZE_COLUMN:
                 return "—" if item.action in {"mkdir", "rmdir"} else format_bytes(item.size)
-            return item.reason
+            return " · ".join(filter(None, (item.reason, item.evidence_text())))
         if role == Qt.ItemDataRole.UserRole:
             return item.action
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -184,7 +185,7 @@ class BackupPlanTableModel(QAbstractTableModel):
             return (
                 f"{self._action_text(item)}\n目标位置：{_absolute_path(self.target, item.relative_path)}\n"
                 f"对应来源：{_absolute_path(self.source, item.relative_path)}\n"
-                f"{item.reason}\n{effect}\n{self.source_name}只读取。"
+                f"{item.reason}\n{item.evidence_text()}\n{effect}\n{self.source_name}只读取。"
             )
         if role == Qt.ItemDataRole.ForegroundRole and index.column() == 0:
             return QColor(_ACTION_COLORS.get(item.action, "#273A46"))
@@ -269,6 +270,10 @@ class VaultBackupPage(FeaturePage):
         self._reviewed_plan: SyncPlan | None = None
         self.last_result: SyncResult | None = None
         self._sync_request: SyncRequest | None = None
+        self._byte_rate = ByteRate()
+        self.current_file = path_label()
+        self.current_file.hide()
+        self.task_panel.layout().addWidget(self.current_file)
         direction = settings.get("direction", "to_local")
         self.direction = direction if direction in {"to_local", "to_portable"} else "to_local"
         local_value = settings.get("local_path", default_local)
@@ -622,6 +627,7 @@ class VaultBackupPage(FeaturePage):
             )
 
         self._sync_request = request
+        self._byte_rate = ByteRate()
         if intent is SyncIntent.MANUAL:
             self.start_task("sync", ConfirmableOperation(operation))
         else:
@@ -770,7 +776,10 @@ class VaultBackupPage(FeaturePage):
             summary += f"，重命名 {result.renamed_items:,} 项"
         if result.baseline_files:
             summary += f"，另有 {result.baseline_files:,} 个文件沿用记录"
-        if result.status == "success":
+        if result.status == "success" and result.preview_error:
+            self.set_status("所选备份操作已完成，剩余差异尚未核实。请重新预览。", "warning")
+            self.status_label.setToolTip(result.preview_error)
+        elif result.status == "success":
             self.set_status(
                 f"仓库备份完成：{target_name}{summary}；所有视频保持原样。",
                 "success",
@@ -800,7 +809,16 @@ class VaultBackupPage(FeaturePage):
         if result.preview_error:
             self.message_logged.emit(f"剩余差异复核未完成：{result.preview_error}")
 
+    def task_progress(self, event: Progress) -> None:
+        if self._sync_request is None or event.activity is None:
+            super().task_progress(event)
+            return
+        self.current_file.show()
+        show_progress(event, self._sync_request, "无视频备份", self._byte_rate, self.set_status,
+                      self.progress_detail, self.current_file, self.progress_bar)
+
     def task_finished(self, status: str, payload: Any) -> None:
+        self.current_file.hide()
         kind = self._task_kind
         super().task_finished(status, payload)
         if status == "ok":

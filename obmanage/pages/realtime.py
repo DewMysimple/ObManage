@@ -454,7 +454,8 @@ class RealtimePanel(QFrame):
                     counts = value.copies
                     self.host._log(f"已复制 {counts.copied_files} 个文件，创建 {value.created_dirs} 个目录，"
                                    f"改名 {counts.renamed_items} 项，删除 {counts.deleted_files} 个文件、"
-                                   f"{counts.deleted_dirs} 个目录。", feature=self.page_key, event="实时同步")
+                                   f"{counts.deleted_dirs} 个目录。", feature=self.page_key, event="实时同步",
+                                   aggregate=True)
                     for entry in counts.deletion_log(self.active_target or self.config["target"]):
                         self.host._log(entry, feature=self.page_key, event="实时同步")
                 self.status = ""

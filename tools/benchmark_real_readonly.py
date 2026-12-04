@@ -65,6 +65,11 @@ def _shape(result, mode):
             if plan is not None:
                 plan.pop("created_at")
                 plan.pop("analysis_summary", None)  # Wall times and cache hits vary between identical plans.
+                plan.pop("sync_counts", None)
+                for item in plan["items"]:
+                    # The same authorized action may be explained by a fresh hash or a live version.
+                    item.pop("source_check", None)
+                    item.pop("target_check", None)
                 context = plan["context"]
                 # Older releases have no byte proofs for individual writes. Compare the
                 # same actions, roots and full manifests across both implementations.

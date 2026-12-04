@@ -110,7 +110,8 @@ def test_active_workspace_progress_and_pending_path_are_visible(application, dir
     assert name in widget.current_file.toolTip() and "1 个待删除项目" in widget.status_label.text()
     assert (portable / "saved.md").read_bytes() == b"copied" and (portable / "old.md").exists()
     entries = [json.loads(line) for line in (widget.state_dir / "operations.jsonl").read_text("utf-8").splitlines()]
-    task = next(e["task"] for e in entries if e["message"] == f"待同步配置：{name}（目标内容与预览不同）")
+    task = next(e.task for e in widget._log_entries if e.message == f"待同步配置：{name}（目标内容与预览不同）")
+    assert all(name not in e["message"] for e in entries)
     assert [e for e in entries if e["task"] == task][-1]["level"] == "warning"
 
 

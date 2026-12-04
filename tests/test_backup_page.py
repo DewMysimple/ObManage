@@ -209,7 +209,7 @@ def test_backup_settings_persist_and_leaving_page_revokes_confirmation(
             "local_path": str(local),
             "portable_path": str(portable),
             "direction": "to_portable",
-            "reuse_attachments": False,
+            "reuse_attachments": True,
         }
     finally:
         dispose(application, window)

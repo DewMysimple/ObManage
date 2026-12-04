@@ -50,9 +50,10 @@ def test_direct_confirmation_has_one_inventory_per_side_and_rejects_later_change
     assert {p.name for p in target.iterdir()} == {"arrived.md", "old.md"}
 
 
-@pytest.mark.parametrize("mismatch", ["direction", "mode", "display", "scheduled", "deep"])
+@pytest.mark.parametrize("mismatch", ["direction", "mode", "display", "scheduled", "deep", "daily", "strict"])
 def test_review_cannot_transfer_to_a_different_request_or_display_copy(roots, mismatch):
     engine, request, source, target = roots
+    request = replace(request, reuse_attachments=mismatch == "strict")
     plan = run_sync(engine, replace(request, intent=SyncIntent.PREVIEW), Event(), None)
     changes = {
         "direction": dict(source=request.target, target=request.source),
@@ -60,6 +61,8 @@ def test_review_cannot_transfer_to_a_different_request_or_display_copy(roots, mi
         "display": dict(reviewed_plan=preview_copy(plan)),
         "scheduled": dict(intent=SyncIntent.SCHEDULED),
         "deep": dict(deep=True),
+        "daily": dict(reuse_attachments=True),
+        "strict": dict(reuse_attachments=False),
     }
     reviewed = replace(replace(request, reviewed_plan=plan), **changes[mismatch])
     with pytest.raises(SyncError):

@@ -8,7 +8,9 @@ from threading import Event
 
 from .engine import SYNC_MODE_NO_VIDEO, SyncEngine
 from .management.recovery import require_recovery_clear
-from .models import Progress, SyncCancelled, SyncError, SyncPlan, SyncResult
+from .models import Progress, SyncCancelled, SyncError, SyncPlan, SyncResult, SyncStage
+from . import sync_progress
+from .scanning.metrics import task_counters
 from .paths import identity, revalidate_roots, validate_root_pair, validate_roots
 from .vault_scope import VaultScope
 
@@ -64,7 +66,7 @@ def _check_no_changes(engine, plan, cancel, progress):
     except (SyncError, OSError) as exc:
         if not plan.context.get("preview_history"):
             raise
-        result = SyncResult("failed", preflight_failed=True, errors=[str(exc)],
+        result = SyncResult("failed", preflight_failed=True, errors=[str(exc)], failure_check=getattr(exc, "evidence_kind", None),
                             selected_vaults=plan.selected_vaults)
         return _refresh_remaining(engine, plan, result, cancel, progress)
     if pending:
@@ -82,6 +84,7 @@ def _refresh_remaining(engine, plan, result, cancel, progress):
     # whole-tree receipt. Observe what is actually left, in the same worker.
     try:
         revalidate_roots(plan.context, target_root=result.target_root)
+        sync_progress.begin(SyncStage.REFRESH)
         if progress:
             progress(Progress("refresh", "正在核对同步后的剩余差异"))
         daily = bool(plan.context.get("reuse_attachments")) and result.status in ("success", "pending")
@@ -112,6 +115,37 @@ def run_sync(
     confirm: Callable[[SyncPlan], bool | frozenset[str]] | None = None,
     executing: Callable[[SyncPlan], None] | None = None,
 ) -> SyncPlan | SyncResult:
+    with task_counters() as metrics:
+        activity = sync_progress.SyncActivity(progress, metrics, deep=request.deep)
+        with sync_progress.ACTIVE.set(activity):
+            try:
+                result = _run_sync(engine, request, cancel, activity.report if progress else None,
+                                   confirm=confirm, executing=executing)
+            except SyncCancelled:
+                engine.content_cache.close()
+                activity.report(Progress("cancelled", "已取消"))
+                raise
+            except Exception:
+                activity.report(Progress("error", "本轮未完成"))
+                raise
+            state = getattr(result, "status", "failed" if result.errors else "success")
+            terminal = "done"
+            if state == "cancelled" or cancel.is_set():
+                engine.content_cache.close()
+                terminal = "cancelled"
+            elif state == "failed" or getattr(result, "preview_error", ""):
+                terminal = "error"
+            activity.report(Progress(terminal, stage=SyncStage.FINALIZE, evidence=getattr(result, "failure_check", None)))
+            result.sync_counts = activity.counts()
+            summary = result.sync_counts.summary()
+            if isinstance(result, SyncPlan):
+                result.analysis_summary = (result.analysis_summary + " " + summary).strip()
+            else:
+                result.timing_summary = (result.timing_summary + " " + summary).strip()
+            return result
+
+
+def _run_sync(engine, request, cancel, progress, *, confirm, executing):
     if request.display_selection is not None and request.intent is not SyncIntent.PREVIEW:
         raise SyncError("同步后的显示刷新只允许读取仓库。")
     if request.deep and request.intent is not SyncIntent.PREVIEW:
@@ -136,6 +170,8 @@ def run_sync(
                               for_execution=not review, for_review=review,
                               allow_history=review and request.display_selection is None, reuse_attachments=daily,
                               cancel=cancel, progress=progress)
+        if request.intent is SyncIntent.PREVIEW:
+            plan.context["review_daily_choice"] = request.reuse_attachments
         if daily and request.intent is SyncIntent.MANUAL and plan.can_execute and not plan.has_changes:
             return _check_no_changes(engine, plan, cancel, progress)
         if request.scheduled_scope is not None and plan.can_select_vaults:
@@ -146,7 +182,8 @@ def run_sync(
     else:
         if (request.intent is not SyncIntent.MANUAL or request.deep or plan.mode != request.mode
                 or not engine.prepared(plan) or not plan.can_execute
-                or not request.reuse_attachments and plan.context.get("reuse_attachments")):
+                or request.reuse_attachments != plan.context.get(
+                    "review_daily_choice", bool(plan.context.get("reuse_attachments")))):
             raise SyncError("预览与本轮同步不匹配，请重新预览变更。")
         # For the same two paths, preflight already checks live volumes, roots and link
         # boundaries. Aliases need resolution, and an empty-source prompt needs its own binding.

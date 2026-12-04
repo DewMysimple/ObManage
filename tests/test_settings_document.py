@@ -5,6 +5,24 @@ import json
 from obmanage.settings import AppSettings, SETTINGS_SCHEMA_VERSION, SettingsDocument, SettingsStore
 
 
+def test_manual_policy_defaults_only_for_a_new_install_and_roundtrips_by_page(tmp_path):
+    store = SettingsStore(tmp_path)
+    doc = store.load_document()
+    assert doc.mirror.reuse_attachments and doc.feature("vault_backup")["reuse_attachments"]
+    for mirror, backup in ((False, True), (True, False)):
+        doc.mirror.reuse_attachments = mirror
+        doc.feature("vault_backup")["reuse_attachments"] = backup
+        store.save_document(doc)
+        doc = SettingsStore(tmp_path).load_document()
+        assert doc.mirror.reuse_attachments is mirror
+        assert doc.feature("vault_backup")["reuse_attachments"] is backup
+    for raw in ({}, {"schema_version": 2, "features": {"mirror": {}, "vault_backup": {}}}):
+        store.path.write_text(json.dumps(raw), encoding="utf-8")
+        doc = store.load_document()
+        assert not doc.mirror.reuse_attachments
+        assert not doc.feature("vault_backup").get("reuse_attachments", False)
+
+
 def test_legacy_flat_settings_migrate_once_without_losing_mirror_state(tmp_path):
     store = SettingsStore(tmp_path)
     legacy = {

@@ -12,6 +12,50 @@ from test_realtime_page import app, shell
 from test_ui import pump_until, wait_for_confirmation
 
 
+@pytest.mark.parametrize("key", ["mirror", "vault_backup"])
+def test_persistent_sync_diagnostics_contain_counts_without_paths(app, shell, key):
+    window, local, disk, backup = shell
+    window._show_page(key)
+    page = window if key == "mirror" else window.pages[key]
+    page.set_direction("to_portable")
+    destination = disk if key == "mirror" else backup
+    (destination / "private-name.md").write_bytes(b"old")
+    page.analyze_button.click()
+    pump_until(app, lambda: not window.busy)
+    (page.sync_button if key == "mirror" else page.execute_button).click()
+    pump_until(app, lambda: not window.busy)
+    assert not (destination / "private-name.md").exists()
+    assert any("private-name.md" in entry.message for entry in window._log_entries)
+    for name in ("ui.log", "operations.jsonl"):
+        stored = (window.state_dir / name).read_text(encoding="utf-8")
+        assert "private-name.md" not in stored and "note.md" not in stored
+        assert str(local) not in stored and local.name + r"\\" not in stored
+        assert "SHA-256" in stored and "回读" in stored
+
+
+def test_retired_worker_cannot_deliver_progress_or_outcome_to_next_job(app, shell):
+    from threading import Event
+    from obmanage.models import Progress, SyncCounts, SyncStage
+    from obmanage.sync_workflow import SyncIntent, SyncRequest
+    from obmanage.ui import SyncWorker
+    window, src, dst, _ = shell
+    req = SyncRequest(str(src), str(dst), "本机", "硬盘", "mirror", SyncIntent.PREVIEW)
+    a, b = (SyncWorker(window._mirror_engine, req, Event()) for _ in range(2))
+    for worker in (a, b):
+        worker.progress.connect(window._on_progress)
+        worker.completed.connect(window._on_completed)
+    try:
+        window._worker = b
+        b.progress.emit(Progress("activity", relative_path="current.md", stage=SyncStage.CONTENT, activity=SyncCounts()))
+        a.progress.emit(Progress("activity", relative_path="old.md", stage=SyncStage.CONTENT, activity=SyncCounts()))
+        a.completed.emit(("error", "old outcome"))
+        assert "current.md" in window.current_file.text() and window._pending_outcome is None
+    finally:
+        window._worker = None
+        a.deleteLater()
+        b.deleteLater()
+
+
 def test_exit_closes_both_pages_file_tracking_before_quitting(app, shell, monkeypatch):
     window, *_ = shell
     closed = []

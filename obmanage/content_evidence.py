@@ -4,9 +4,11 @@ from __future__ import annotations
 import ctypes
 import os
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .paths import native
+from .models import EvidenceKind
+from .scanning.metrics import count
 
 
 class _FileBasicInfo(ctypes.Structure):
@@ -119,6 +121,9 @@ def _file_version(path, state, volume, *, attributes_only):
         return state["ctime_ns"]
     if not volume.lower().startswith("\\\\?\\volume{") or not volume.lower().endswith(":ntfs"):
         return None
+    count("ntfs_version_queries")
+    if attributes_only:
+        count("ntfs_metadata_hints")
     try:
         fd = _reviewed_fd(path, access=_FILE_READ_ATTRIBUTES if attributes_only else REVIEW_METADATA_ACCESS)
         try:
@@ -148,6 +153,11 @@ def preview_version_hint(path, state, volume):
 class FileEvidence:
     version: str | int | None
     digest: str
+    # For explaining this observation only. Never becomes part of a durable version or baseline.
+    kind: EvidenceKind = field(default=EvidenceKind.HASHED, compare=False)
+
+    def observed(self, kind):
+        return self if self.kind == kind else FileEvidence(self.version, self.digest, kind)
 
     def baseline(self, state):
         return dict(state, content_version=self.version)

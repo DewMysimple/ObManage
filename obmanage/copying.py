@@ -5,7 +5,7 @@ import hashlib
 import time
 from typing import BinaryIO, Callable
 from .reading import BUFFER_LIMIT, buffer_size
-from .scanning.metrics import current
+from .scanning.metrics import counter_sink, current
 
 
 COPY_BUFFER_SIZE = BUFFER_LIMIT
@@ -30,6 +30,7 @@ def copy_stream_and_hash(
     digest = hashlib.sha256()
     copied = 0
     metrics = current()
+    counters = counter_sink()
     while True:
         check_cancel()
         if metrics is None:
@@ -38,7 +39,8 @@ def copy_stream_and_hash(
             started = time.perf_counter_ns()
             count = source.readinto(buffer)
             metrics.elapsed("source_read", (time.perf_counter_ns() - started) / 1e9)
-            metrics.add("source_read_bytes", count)
+        if counters is not None:
+            counters.add("source_read_bytes", count)
         if not count:
             break
         block = view[:count]
@@ -56,8 +58,8 @@ def copy_stream_and_hash(
             if written <= 0:
                 raise OSError("写入流未接受任何数据。")
             offset += written
-            if metrics is not None:
-                metrics.add("stage_write_bytes", written)
+            if counters is not None:
+                counters.add("stage_write_bytes", written)
         digest.update(block)
         copied += count
         if progress is not None:

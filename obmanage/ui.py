@@ -62,7 +62,8 @@ from .models import PlanItem, Progress, SyncCancelled, SyncError, SyncPlan, Sync
 from .paths import validate_state_separation
 from .scheduler import Scheduler
 from .settings import SettingsStore
-from .tasking import ConfirmationDialog, ConfirmationExchange, FeatureWorker, TaskConfirmation
+from .tasking import ConfirmationDialog, ConfirmationExchange, FeatureWorker, MirrorProgressRelay, TaskConfirmation
+from .pages.sync_status import ByteRate, path_label, show_progress
 from .sync_workflow import (
     SyncIntent, SyncRequest, confirmation_text, preview_copy, run_sync, sync_input_error,
     would_empty_target,
@@ -246,7 +247,7 @@ class PlanTableModel(QAbstractTableModel):
                 return absolute_item_path(self.target_path, item.relative_path)
             if column == self.SIZE_COLUMN:
                 return "—" if item.action in ("mkdir", "rmdir") else format_bytes(item.size)
-            return self.reason_text(item)
+            return " · ".join(filter(None, (self.reason_text(item), item.evidence_text())))
         if role == Qt.ItemDataRole.UserRole:
             return item.action
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -256,7 +257,7 @@ class PlanTableModel(QAbstractTableModel):
                 f"目标位置：{absolute_item_path(self.target_path, item.relative_path)}\n"
                 f"对应来源：{absolute_item_path(self.source_path, item.relative_path)}\n"
                 f"{self.reason_text(item)}\n"
-                f"{item.reason}\n"
+                f"{item.reason}\n{item.evidence_text()}\n"
                 f"{self.source_name}只读取，不覆盖或删除。"
             )
         if role == Qt.ItemDataRole.ForegroundRole and column == 0:
@@ -341,39 +342,10 @@ class SyncWorker(QThread):
             ConfirmationExchange(self.confirmation_requested.emit, cancel)
             if request.intent is SyncIntent.MANUAL else None
         )
-        self.last_progress = 0.0
-        self.last_phase = ""
-        self._rate_key: tuple[str, str] | None = None
-        self._rate_started = 0.0
-        self._rate_initial_bytes = 0
-        self._rate_last_bytes = 0
-        self._copy_started = 0.0
-        self._copy_initial_bytes = 0
+        self._relay = MirrorProgressRelay(self)
 
-    def _progress(self, progress: Progress) -> None:
-        # Avoid flooding the GUI event queue when scanning tens of thousands of files.
-        now = time.monotonic()
-        # Calculate timing before throttling, so a fast source→target hash boundary
-        # cannot be missed by the UI and counted as one progressively slower file.
-        key = (progress.phase, progress.relative_path)
-        if key != self._rate_key or progress.completed_bytes < self._rate_last_bytes:
-            self._rate_key = key
-            self._rate_started = now
-            self._rate_initial_bytes = progress.completed_bytes
-        self._rate_last_bytes = progress.completed_bytes
-        if progress.phase in ("copy", "copied"):
-            if not self._copy_started:
-                self._copy_started = now
-                self._copy_initial_bytes = progress.completed_bytes
-            progress._rate_started = self._copy_started
-            progress._rate_initial_bytes = self._copy_initial_bytes
-        else:
-            progress._rate_started = self._rate_started
-            progress._rate_initial_bytes = self._rate_initial_bytes
-        if now - self.last_progress >= 0.08 or (progress.phase == "done" and self.last_phase != "done"):
-            self.last_progress = now
-            self.last_phase = progress.phase
-            self.progress.emit(progress)
+    def _progress(self, event: Progress) -> None:
+        self._relay.offer(event)
 
     @Slot()
     def run(self) -> None:
@@ -495,12 +467,7 @@ class MainWindow(QMainWindow):
         self._pending_outcome: tuple[str, Any] | None = None
         self._operation = ""
         self._job_started = 0.0
-        self._progress_key: tuple[str, str] | None = None
-        self._progress_started = 0.0
-        self._progress_initial_bytes = 0
-        self._progress_last_bytes = 0
-        self._copy_started = 0.0
-        self._copy_initial_bytes = 0
+        self._byte_rate = ByteRate()
         self._exit_requested = False
         self._tray_close_notified = False
         self._log_dialog: QDialog | None = None
@@ -888,10 +855,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         progress_layout.addWidget(self.progress_bar)
-        self.current_file = QLabel("")
-        self.current_file.setObjectName("Muted")
-        self.current_file.setMinimumWidth(0)
-        self.current_file.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.current_file = path_label()
         progress_layout.addWidget(self.current_file)
 
         footer = QWidget()
@@ -1142,8 +1106,7 @@ class MainWindow(QMainWindow):
         worker = FeatureWorker(operation, cancellable=page.task_cancellable())
         worker.setParent(self)
         worker.confirmation_requested.connect(self._show_worker_confirmation)
-        worker.progress.connect(page.task_progress)
-        worker.progress.connect(self._on_feature_stage_changed)
+        worker.progress.connect(self._on_feature_progress)
         worker.completed.connect(self._on_feature_completed)
         worker.finished.connect(self._feature_thread_finished)
         worker.finished.connect(worker.deleteLater)
@@ -1158,7 +1121,13 @@ class MainWindow(QMainWindow):
         worker.start()
 
     @Slot(object)
-    def _on_feature_stage_changed(self, event) -> None:
+    def _on_feature_progress(self, event) -> None:
+        worker = self._feature_worker
+        if worker is None or self.sender() is not worker or self._feature_page is None:
+            return
+        if getattr(event, "activity", None) is not None and worker.cancel_event.is_set():
+            return
+        self._feature_page.task_progress(event)
         if event.phase in {"recovering-deployment", "restoring-sessions"}:
             self._refresh_actions()
 
@@ -1275,10 +1244,13 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_feature_completed(self, outcome: tuple[str, Any]) -> None:
-        self._feature_outcome = outcome
+        if self.sender() is self._feature_worker:
+            self._feature_outcome = outcome
 
     @Slot()
     def _feature_thread_finished(self) -> None:
+        if self._feature_worker is None or self.sender() is not self._feature_worker:
+            return
         self._dismiss_worker_confirmation()
         worker = self._feature_worker
         page = self._feature_page
@@ -1852,8 +1824,7 @@ class MainWindow(QMainWindow):
         self._job_started = time.monotonic()
         event = ("analyze_deep" if request.deep else "analyze") if request.intent is SyncIntent.PREVIEW else "sync"
         self._begin_log_task("mirror", event)
-        self._progress_key = None
-        self._copy_started = 0.0
+        self._byte_rate = ByteRate()
         self.progress_bar.setRange(0, 0)
         self.current_file.setText("正在准备…")
         self.speed_label.setText("")
@@ -1879,6 +1850,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _show_mirror_execution(self, preview: SyncPlan | None) -> None:
+        if self._worker is None or self.sender() is not self._worker:
+            return
         request = self._worker.request
         self._operation = "execute"
         self._catalog_display.invalidate()
@@ -1897,10 +1870,13 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_completed(self, outcome: tuple[str, Any]) -> None:
-        self._pending_outcome = outcome
+        if self.sender() is self._worker:
+            self._pending_outcome = outcome
 
     @Slot()
     def _thread_finished(self) -> None:
+        if self._worker is None or self.sender() is not self._worker:
+            return
         operation = self._operation
         request = self._worker.request
         scheduled = request.intent is SyncIntent.SCHEDULED
@@ -1983,7 +1959,7 @@ class MainWindow(QMainWindow):
             self.empty_title.setText("本轮无法同步")
             self.empty_detail.setText(errors[0] if errors else "请查看异常列表及日志。")
             for error in errors:
-                self._log(error, level="error")
+                self._log(error, level="error", feature="mirror")
             if scheduled:
                 self._log("定时任务本轮跳过；下次到点重新检查。")
             self._notify("本轮无法同步", errors[0] if errors else "请查看日志。", warning=True)
@@ -1993,11 +1969,11 @@ class MainWindow(QMainWindow):
             f"分析完成：以下操作仅发生在 {target_name} {plan.target}；新增 {counts['add']} 文件 / {counts['mkdir']} 文件夹，"
             f"更新 {counts['update']}，重命名 {counts.get('rename', 0)}，删除 {counts['delete']} 文件 / {counts['rmdir']} 文件夹，"
             f"跳过 {counts['skip']}，待复制 {format_bytes(plan.bytes_to_copy)}。"
-            + (f" {plan.analysis_summary}。" if plan.analysis_summary else "")
+            + (f" {plan.analysis_summary}" if plan.analysis_summary else ""), feature="mirror"
         )
         if counts["defer"]:
             for path in plan.pending_settings:
-                self._log(f"待同步配置：{path}", level="warning")
+                self._log(f"待同步配置：{path}", level="warning", feature="mirror")
         if not plan.has_changes:
             if counts["verify"] or counts["baseline"]:
                 pending = f" 另有 {counts['defer']:,} 个活动配置待同步。" if counts["defer"] else ""
@@ -2097,7 +2073,10 @@ class MainWindow(QMainWindow):
         self.current_file.setText(summary)
         self.current_file.setToolTip(summary)
         self.speed_label.setText(f"用时 {result.duration_seconds:,.1f} 秒")
-        if result.status == "success":
+        if result.status == "success" and result.preview_error:
+            self._set_status("所选操作已完成，剩余差异尚未核实。请重新预览。", "warning")
+            self.current_file.setToolTip(result.preview_error)
+        elif result.status == "success":
             self._set_status(f"同步完成，{target_name}已更新；本程序未覆盖或删除{source_name}的文件。", "success")
             self.progress_bar.setValue(1000)
             self._log(f"同步成功：{summary} {source_name}只读取，未覆盖或删除；用时 {result.duration_seconds:.1f} 秒。")
@@ -2136,73 +2115,13 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_progress(self, progress: Progress) -> None:
-        if self._worker is None or self._exit_requested:
+        worker = self._worker
+        if (worker is None or self.sender() is not worker or self._exit_requested
+                or self._cancel_event.is_set() or progress.activity is None):
             return
-        if self._cancel_event.is_set():
-            return
-        request = self._worker.request
-        source_name, target_name = request.source_name, request.target_name
-        names = {
-            "scan": "正在扫描文件",
-            "hash": "正在校验文件内容",
-            "compare": "正在比较差异",
-            "copy": "正在复制文件",
-            "copied": "正在复制文件",
-            "delete": f"正在清理{target_name}多余内容",
-            "done": "正在完成本轮任务",
-        }
-        if self._operation == "execute" and progress.phase in ("copy", "copied", "hash"):
-            message = f"正在复制并校验至{target_name}；{source_name}只读取"
-        elif progress.phase == "hash":
-            message = "当前文件写入校验" if self._operation == "execute" else "当前文件内容校验"
-        elif progress.phase == "delete":
-            message = f"仅从{target_name}删除多余内容；{source_name}只读取"
-        elif progress.phase in ("copy", "copied", "rename"):
-            message = f"正在更新{target_name}；{source_name}只读取"
-        else:
-            message = (progress.message or names.get(progress.phase, "正在处理…")).replace("源端", source_name).replace("目标", target_name)
-        self._set_status(message, "busy")
-        path = progress.relative_path or "正在检查仓库…"
-        actual = absolute_item_path(request.target, progress.relative_path)
-        self.current_file.setText(f"{target_name}：{actual}" if self._operation == "execute" and progress.relative_path else path)
-        self.current_file.setToolTip(
-            f"本次只读取：{request.source}\n本次仅修改：{request.target}\n{path}"
-        )
-        if progress.total_bytes > 0:
-            self.progress_bar.setRange(0, 1000)
-            self.progress_bar.setValue(min(1000, int(progress.completed_bytes * 1000 / progress.total_bytes)))
-            now = time.monotonic()
-            key = (progress.phase, progress.relative_path)
-            if key != self._progress_key or progress.completed_bytes < self._progress_last_bytes:
-                self._progress_started = now
-                self._progress_initial_bytes = progress.completed_bytes
-            self._progress_key = key
-            self._progress_last_bytes = progress.completed_bytes
-            if progress.phase in ("copy", "copied"):
-                if not self._copy_started:
-                    self._copy_started = now
-                    self._copy_initial_bytes = progress.completed_bytes
-                started = self._copy_started
-                initial_bytes = self._copy_initial_bytes
-            else:
-                started = self._progress_started
-                initial_bytes = self._progress_initial_bytes
-            started = getattr(progress, "_rate_started", started)
-            initial_bytes = getattr(progress, "_rate_initial_bytes", initial_bytes)
-            elapsed = now - started
-            rate = max(0, progress.completed_bytes - initial_bytes) / max(0.1, elapsed)
-            speed = f" · {format_bytes(rate)}/秒" if elapsed >= 0.15 else ""
-            label = "当前文件 " if progress.phase in ("hash", "recheck") else "总计 "
-            self.speed_label.setText(
-                f"{label}{format_bytes(progress.completed_bytes)} / {format_bytes(progress.total_bytes)}{speed}"
-            )
-        elif progress.total_files > 0:
-            self.progress_bar.setRange(0, 1000)
-            self.progress_bar.setValue(min(1000, int(progress.completed_files * 1000 / progress.total_files)))
-            self.speed_label.setText(f"{progress.completed_files:,} / {progress.total_files:,} 项")
-        else:
-            self.progress_bar.setRange(0, 0)
-            self.speed_label.setText(f"{progress.completed_files:,} 项" if progress.completed_files else "")
+        task = "定时镜像" if worker.request.intent is SyncIntent.SCHEDULED else "仓库镜像"
+        show_progress(progress, worker.request, task, self._byte_rate, self._set_status,
+                      self.speed_label, self.current_file, self.progress_bar)
 
     @Slot()
     def cancel_operation(self) -> None:
@@ -2272,7 +2191,7 @@ class MainWindow(QMainWindow):
                   "prepare_clear": "检查完成范围", "clear_all": "确认完成", "maintain_backups": "整理部署备份"}
         event = events.get(kind, kind or "任务")
         self._log_context = (feature, event, uuid.uuid4().hex)
-        self._log("任务开始。")
+        self._log("任务开始。", aggregate=True)
 
     def _end_log_task(self, context, outcome):
         if context is None:
@@ -2283,14 +2202,20 @@ class MainWindow(QMainWindow):
         issues = getattr(payload, "issues", ()) or getattr(getattr(payload, "choices", None), "issues", ())
         level = ("cancelled" if result_status == "cancelled" else
                  "error" if status == "error" or errors or result_status in ("failed", "error", "partial") else
-                 "warning" if issues or getattr(payload, "pending_settings", ()) else "success")
+                 "warning" if issues or getattr(payload, "pending_settings", ()) or getattr(payload, "preview_error", "") else "success")
         label = {"success": "任务完成。", "error": "任务未完成，请查看本次任务记录。",
                  "cancelled": "任务已取消。", "warning": "任务返回了提示或不完整结果，请查看本次任务记录。"}[level]
-        self._log(label, feature=context[0], event=context[1], task=context[2], level=level)
+        if context[0] in ("mirror", "vault_backup"):
+            if isinstance(payload, SyncPlan) and payload.analysis_summary:
+                label += " " + payload.analysis_summary
+            elif isinstance(payload, SyncResult):
+                label += (f" 复制 {payload.copied_files:,} 个文件，删除 {payload.deleted_files:,} 个文件、"
+                          f"{payload.deleted_dirs:,} 个目录。{payload.timing_summary}")
+        self._log(label, feature=context[0], event=context[1], task=context[2], level=level, aggregate=True)
         if self._log_context == context:
             self._log_context = None
 
-    def _log(self, message: str, *, feature=None, event=None, task=None, level="info") -> None:
+    def _log(self, message: str, *, feature=None, event=None, task=None, level="info", aggregate=False) -> None:
         context = self._log_context
         if context and (feature is None or feature == context[0]):
             feature, default_event, default_task = context
@@ -2303,6 +2228,10 @@ class MainWindow(QMainWindow):
         self._log_entries.append(entry)
         if self._log_dialog is not None:
             self._log_dialog.set_entries(self._log_entries, self._log_issues)
+        # Paths, filenames and filesystem exceptions remain available in the current window.
+        # Persist mirror diagnostics only at their structured, aggregate-producing call sites.
+        if feature in ("mirror", "vault_backup") and not aggregate:
+            return
         if self._state_location_error():
             return
         logging.getLogger(__name__).info(message)

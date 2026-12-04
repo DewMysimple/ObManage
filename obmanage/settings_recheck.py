@@ -6,6 +6,7 @@ import errno
 import os
 
 from .models import SyncError
+from .scanning.metrics import count
 from .paths import checked_child, checked_child_snapshot, identity, native
 from .vault_scope import path_key
 
@@ -114,6 +115,7 @@ class SettingsRecheck:
             expected = self.digests[relative][0 if side == "source" else 1]
             try:
                 if hash_file(path, current, cancel, None, relative) == expected:
+                    count("digest_matches")
                     return True
             except (FileChanged, OSError) as exc:
                 if isinstance(exc, OSError) and not sharing_violation(exc, [path]):
@@ -141,6 +143,7 @@ class SettingsRecheck:
             reason = "目标内容与预览不同"
             try:
                 if hash_file(path, current, cancel, None, name) == self.digests[name][1]:
+                    count("digest_matches")
                     return
             except OSError as exc:
                 if not sharing_violation(exc, [path]):

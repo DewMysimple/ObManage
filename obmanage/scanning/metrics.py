@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from functools import wraps
 
 _CURRENT: ContextVar[ScanMetrics | None] = ContextVar("scan_metrics", default=None)
+_COUNTERS: ContextVar[ScanMetrics | None] = ContextVar("task_counters", default=None)
 _SCOPES: ContextVar[tuple[str, ...]] = ContextVar("scan_metric_scopes", default=())
 _LOG = logging.getLogger("obmanage.scan")
 
@@ -138,6 +139,22 @@ def current() -> ScanMetrics | None:
     return _CURRENT.get()
 
 
+def counter_sink() -> ScanMetrics | None:
+    return _CURRENT.get() or _COUNTERS.get()
+
+
+@contextmanager
+def task_counters():
+    """Share I/O counters without enabling debug timers on every metadata query."""
+    sink = counter_sink()
+    if sink is not None:
+        yield sink
+    else:
+        sink = ScanMetrics()
+        with _COUNTERS.set(sink):
+            yield sink
+
+
 def debug_metrics(name):
     return ScanMetrics(name) if _LOG.isEnabledFor(logging.DEBUG) else None
 
@@ -147,7 +164,7 @@ def log_metrics(metrics):
 
 
 def count(name: str, amount: int = 1) -> None:
-    metrics = _CURRENT.get()
+    metrics = counter_sink()
     if metrics is not None:
         metrics.add(name, amount)
 

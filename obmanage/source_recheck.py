@@ -343,6 +343,10 @@ class FileContentLeases:
                 return
             granted = pending.result()
         for name, grant in granted:
+            if self.leases.get(name) is not None and not self.intact(name):
+                count("invalid_watches_replaced")
+            if grant is not None:
+                count("file_watches_granted")
             self.digests.pop(name, None)
             self.leases[name] = grant
 

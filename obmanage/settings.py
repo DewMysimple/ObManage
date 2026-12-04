@@ -91,10 +91,6 @@ class SettingsStore:
 
     def load_document(self) -> SettingsDocument:
         self.last_error = ""
-        if not self.path.exists():
-            self._document = SettingsDocument()
-            self._loaded_legacy = False
-            return self._document
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
@@ -111,6 +107,13 @@ class SettingsStore:
             self._document = document
             self._loaded_legacy = True
             return document
+        except FileNotFoundError:
+            # Only a genuinely new installation gets the recommended manual policy.
+            # Missing keys in existing or unreadable documents keep strict verification.
+            self._document = SettingsDocument(mirror=AppSettings(reuse_attachments=True),
+                                              features={"vault_backup": {"reuse_attachments": True}})
+            self._loaded_legacy = False
+            return self._document
         except (OSError, ValueError, TypeError) as exc:
             self.last_error = f"设置文件无法读取，已使用默认设置：{exc}"
             self._document = SettingsDocument()
