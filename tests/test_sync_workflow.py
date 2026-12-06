@@ -1,4 +1,5 @@
 from dataclasses import replace
+import hashlib
 from threading import Event
 
 import pytest
@@ -223,10 +224,12 @@ def test_recovered_temp_forces_new_inventory_before_other_deletions(roots):
     plan = run_sync(engine, replace(request, intent=SyncIntent.PREVIEW), Event(), None)
     store = BaselineStore(engine.state_dir)
     try:
-        store.register_temp(plan.pair_id, str(owned), identity(snapshot(owned)))
+        expected = engine_module._stage_expectation(plan, str(owned), 7, hashlib.sha256(b"partial").hexdigest())
+        store.register_temp(plan.pair_id, str(owned), identity(snapshot(owned)), expectation=expected)
     finally:
         store.close()
 
+    plan = run_sync(engine, replace(request, intent=SyncIntent.PREVIEW), Event(), None)
     def change(event):
         if event.phase == "delete" and event.relative_path == owned.name:
             (source / "note.md").write_bytes(b"edited during recovery")

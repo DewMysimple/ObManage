@@ -93,6 +93,21 @@ def analyze_changes(app, widget):
     assert widget.sync_button.isEnabled()
 
 
+def test_restart_preview_names_an_unregistered_stage_without_touching_files(application, directional_window):
+    widget, local, portable = directional_window
+    residue = portable / ".obmanage-interrupted.tmp"
+    residue.write_bytes(b"unregistered")
+    (local / "new.md").write_bytes(b"pending")
+    (portable / "old.md").write_bytes(b"protected")
+    original = contents(portable)
+    widget.analyze()
+    wait_for_idle(application, widget)
+    assert widget.plan and not widget.plan.can_execute
+    assert residue.name in widget.empty_detail.text() and "人工检查" in widget.empty_detail.text()
+    assert any(i.relative_path == residue.name and i.action == "error" for i in widget.plan.items)
+    assert contents(portable) == original
+
+
 def test_active_workspace_progress_and_pending_path_are_visible(application, directional_window):
     widget, local, portable = directional_window
     name = ".obsidian/workspace.json"

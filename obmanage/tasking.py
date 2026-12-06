@@ -107,12 +107,14 @@ class MirrorProgressRelay(QObject):
     """At most one GUI wakeup and one latest snapshot, even while the UI is busy."""
 
     wake = Signal()
+    delivered = Signal(object)
 
     def __init__(self, worker):
         super().__init__(worker)
-        self.deliver = worker.progress.emit
+        self.delivered.connect(worker.progress)
         self.lock = threading.Lock()
         self.latest = None
+        self.latest_metrics = None
         self.queued = self.cooling = False
         self.group = None
         self.timer = QTimer(self)
@@ -123,27 +125,45 @@ class MirrorProgressRelay(QObject):
 
     def offer(self, event):
         # A tiny file can rotate through all three transfer steps in microseconds.
+        metrics = current()
+        measured = metrics is not None and "gui_progress" in metrics.detail_phases
+        if measured:
+            started = time.perf_counter()
         group = ("transfer" if event.stage in (SyncStage.COPY, SyncStage.VERIFY, SyncStage.PUBLISH)
                  else (event.stage, event.side))
         with self.lock:
+            if measured:
+                metrics.add("gui_offered")
+                if self.latest is not None:
+                    metrics.add("gui_merged")
             self.latest = event
+            self.latest_metrics = metrics if measured else None
             urgent = self.group != group or event.phase in ("done", "error", "cancelled")
             self.group = group
-            if self.queued or self.cooling and not urgent:
-                return
-            self.queued = True
-        self.wake.emit()
+            wake = not self.queued and (not self.cooling or urgent)
+            if wake:
+                self.queued = True
+        if measured:
+            metrics.elapsed("gui_offer", time.perf_counter() - started)
+        if wake:
+            self.wake.emit()
 
     @Slot()
     def drain(self):
         with self.lock:
             event, self.latest = self.latest, None
+            metrics, self.latest_metrics = self.latest_metrics, None
             self.queued = False
             self.cooling = event is not None
         if event is not None:
-            self.deliver(event)
             # A fast file followed by a blocking OS call still has a trailing refresh.
             self.timer.start()
+            if metrics is not None:
+                started = time.perf_counter()
+                metrics.add("gui_delivered")
+            self.delivered.emit(event)
+            if metrics is not None:
+                metrics.elapsed("gui_delivery", time.perf_counter() - started)
 
 
 class FeatureWorker(QThread):

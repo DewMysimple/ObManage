@@ -47,6 +47,9 @@ class RealtimeStore:
                 CREATE TABLE IF NOT EXISTS stages (
                     token TEXT NOT NULL REFERENCES bindings ON DELETE CASCADE,
                     path TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(token, path));
+                CREATE TABLE IF NOT EXISTS stage_checks (
+                    token TEXT NOT NULL, path TEXT NOT NULL, expectation TEXT NOT NULL,
+                    PRIMARY KEY(token, path), FOREIGN KEY(token, path) REFERENCES stages(token, path) ON DELETE CASCADE);
                 CREATE TABLE IF NOT EXISTS held_removals (
                     token TEXT NOT NULL REFERENCES bindings ON DELETE CASCADE,
                     path TEXT NOT NULL, PRIMARY KEY(token, path));
@@ -156,10 +159,20 @@ class LiveCopyRecords:
         lexical_child_path(self.target, name)
         return name
 
-    def register_temp(self, pair_id, path, identity):
+    def register_temp(self, pair_id, path, identity, *, expectation=None):
+        name = self._relative(path)
         with self.store.db:
             self.store.db.execute("INSERT INTO stages VALUES(?,?,?)",
-                                  (self.token, self._relative(path), json.dumps(identity)))
+                                  (self.token, name, json.dumps(identity)))
+            if expectation is not None:
+                self.store.db.execute("INSERT INTO stage_checks VALUES(?,?,?)", (self.token, name, json.dumps(expectation)))
+
+    def stage_records(self, pair_id):
+        rows = self.store.db.execute(
+            "SELECT path, identity, expectation FROM stages LEFT JOIN stage_checks USING(token,path) WHERE token=?",
+            (self.token,))
+        return [(native(lexical_child_path(self.target, p)), tuple(json.loads(ident)), json.loads(check) if check else None)
+                for p, ident, check in rows]
 
     def temps(self, pair_id):
         rows = self.store.db.execute("SELECT path,identity FROM stages WHERE token=?", (self.token,))
@@ -168,6 +181,11 @@ class LiveCopyRecords:
     def unregister_temp(self, path):
         with self.store.db:
             self.store.db.execute("DELETE FROM stages WHERE token=? AND path=?", (self.token, self._relative(path)))
+
+    def forget_absent_temp(self, pair_id, path, ident):
+        with self.store.db:
+            self.store.db.execute("DELETE FROM stages WHERE token=? AND path=? AND identity=?",
+                                  (self.token, self._relative(path), json.dumps(ident)))
 
     def finalize_copy(self, pair_id, name, source, target, digest, temp_path):
         with self.store.db:

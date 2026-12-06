@@ -42,9 +42,11 @@ class ScanMetrics:
     _scoped_counts: dict = field(default_factory=dict, repr=False)
     _spans: dict = field(default_factory=dict, repr=False)
     _origin_ns: int = field(default_factory=time.perf_counter_ns, repr=False)
+    _count_revision: int = field(default=0, init=False, repr=False)
 
     def _add_locked(self, name, amount):
         self.counts[name] += amount
+        self._count_revision += 1
         if self.detail_phases:
             for scope in _SCOPES.get():
                 self._scoped_counts.setdefault(scope, Counter())[name] += amount
@@ -91,6 +93,12 @@ class ScanMetrics:
     def tally(self, names):
         with self._lock:
             return {name: self.counts[name] for name in names}
+
+    def changed_tally(self, names, previous_revision):
+        with self._lock:
+            if self._count_revision == previous_revision:
+                return previous_revision, None
+            return self._count_revision, {name: self.counts[name] for name in names}
 
     def record_vault(self, ordinal, seconds, files, directories, size, complete, *, stage="statistics"):
         """Retain bounded, anonymous per-vault measurements for this task."""

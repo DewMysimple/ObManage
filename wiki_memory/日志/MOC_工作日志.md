@@ -3,7 +3,7 @@ type: moc
 status: active
 kind: process
 importance: high
-updated: 2026-12-04
+updated: 2026-12-06
 topic: work-log-index
 source_logs: []
 supersedes: null
@@ -15,6 +15,7 @@ supersedes: null
 
 | 时间 | 类型 | 目标 | 状态 | 主题 | 日志 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-06 | maintenance | - | archived | mirror-evidence-and-interruption-recovery | [镜像证据复用与中断恢复](./2026-12-04-镜像证据复用与中断恢复.md) |
 | 2026-12-04 | feature | - | archived | daily-sync-evidence-progress | [日常同步策略与核验进度](./2026-12-04-日常同步策略与核验进度.md) |
 | 2026-12-02 | feature | - | archived | restart-daily-mirror-sync | [重启后按变更同步笔记](./2026-12-02-重启后按变更同步笔记.md) |
 | 2026-12-02 | bug | - | archived | cold-restart-preview | [重启后快速预览与内容复核](./2026-12-02-重启后快速预览与内容复核.md) |

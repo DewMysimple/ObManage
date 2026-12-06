@@ -32,16 +32,20 @@ class SyncActivity:
         self.last_key = None
         self.last_activity = 0.0
         self.metrics = metrics
-        self.initial = self.metrics.tally(_COUNTERS)
+        self.count_revision, self.initial = self.metrics.changed_tally(_COUNTERS, None)
+        self.last_counts = SyncCounts()
 
     def counts(self):
-        c = self.metrics.tally(_COUNTERS)
+        self.count_revision, c = self.metrics.changed_tally(_COUNTERS, self.count_revision)
+        if c is None:
+            return self.last_counts
         for key, value in self.initial.items():
             c[key] -= value
-        return SyncCounts(c["source_hash_bytes"] + c["source_read_bytes"], c["target_hash_bytes"],
-                          c["stage_write_bytes"], c["staged_hash_bytes"], c["published_bytes"],
-                          c["stable_hashes"] + c["copy_hashes"], c["digest_matches"], c["version_hits"],
-                          c["watch_hits"], c["retained_checks"], c["ntfs_version_queries"])
+        self.last_counts = SyncCounts(c["source_hash_bytes"] + c["source_read_bytes"], c["target_hash_bytes"],
+                                      c["stage_write_bytes"], c["staged_hash_bytes"], c["published_bytes"],
+                                      c["stable_hashes"] + c["copy_hashes"], c["digest_matches"], c["version_hits"],
+                                      c["watch_hits"], c["retained_checks"], c["ntfs_version_queries"])
+        return self.last_counts
 
     def begin(self, stage, side="", detail=""):
         self.stage, self.side, self.detail = stage, side, detail

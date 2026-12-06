@@ -136,7 +136,7 @@ def hold_windows_directory(path: str | Path, expected: tuple | None = None, *, c
         actual = identity(snapshot(path))
         if (not actual or actual[0] != "dir" or not actual[2]
                 or (not create and actual != expected)):
-            raise SyncError(f"无法固定新增范围内的目录身份：{path}")
+            raise SyncError(f"目标目录身份已改变或无法核实：{path}")
         yield actual
     finally:
         close(handle)
@@ -218,8 +218,12 @@ def publish_windows_stage(handle, target):
 
 def discard_windows_stage(path, expected):
     with open_windows_stage(path, expected) as (_, handle):
-        delete = ctypes.c_int(1)
-        _set_windows_file_information(handle, 4, ctypes.byref(delete), ctypes.sizeof(delete))  # FileDispositionInfo
+        discard_stage_handle(handle)
+
+
+def discard_stage_handle(handle):
+    delete = ctypes.c_int(1)
+    _set_windows_file_information(handle, 4, ctypes.byref(delete), ctypes.sizeof(delete))  # FileDispositionInfo
 
 
 @measured("plain_chain", calls=True)

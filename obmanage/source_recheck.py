@@ -367,6 +367,19 @@ class FileContentLeases:
     def remember(self, relative, state, digest, grant, version=None):
         if grant is not None and self.leases.get(relative) is grant and self.intact(relative):
             self.digests[relative] = state, FileEvidence(version, digest)
+            return True
+        return False
+
+    def refresh_generation(self, root, volume, *, deep=False):
+        ntfs = volume.lower().endswith(":ntfs")
+        generation = journal_generation(root) if ntfs else None
+        if deep or generation != self.journal or ntfs and generation is None:
+            self.digests.clear()
+        self.journal = generation
+
+    def release_file(self, relative):
+        self.digests.pop(relative, None)
+        self.cache.discard(self.leases.pop(relative, None))
 
     def prune(self, entries):
         # If the tree exceeds the handle budget, protect the bytes that would
@@ -436,10 +449,7 @@ class MirrorContentCache:
                     if observer is not None:
                         temporary.callback(observer.close)
             if observer is not None:
-                generation = journal_generation(root) if volume.lower().endswith(":ntfs") else None
-                if deep or generation != observer.journal:
-                    observer.digests.clear()
-                observer.journal = generation
+                observer.refresh_generation(root, volume, deep=deep)
                 bound[side] = observer
 
 

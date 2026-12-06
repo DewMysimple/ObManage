@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import errno
+import hashlib
 import stat
 from pathlib import Path
 from threading import Barrier, Event, Lock, enumerate as enumerate_threads, get_ident
@@ -42,6 +43,95 @@ def synchronize(engine, source, target, **kwargs):
     result = engine.execute(plan, **kwargs)
     assert not result.errors, result.errors
     return plan, result
+
+
+@pytest.mark.parametrize("replace_root", [False, True])
+def test_bound_parent_is_checked_before_creating_a_stage(mirror, monkeypatch, replace_root):
+    engine, source, target = mirror
+    parent = target if replace_root else target / "folder"
+    parent.mkdir(exist_ok=True)
+    relative = "new.md" if replace_root else "folder/new.md"
+    put(source, relative, b"staged data")
+    plan = analyze(engine, source, target)
+    original_parent = parent.with_name(parent.name + "-original")
+    stage_calls = []
+    start, mkstemp = engine._start_copy, engine_module.tempfile.mkstemp
+
+    def swap(plan, item, store, cancel, checkpoint, executor, **kwargs):
+        def change_parent(force=False):
+            checkpoint(force)
+            parent.rename(original_parent)
+            parent.mkdir()
+            put(parent, "independent.md", b"keep")
+        return start(plan, item, store, cancel, change_parent, executor, **kwargs)
+
+    def record_creation(*args, **kwargs):
+        stage_calls.append(kwargs["dir"])
+        return mkstemp(*args, **kwargs)
+    monkeypatch.setattr(engine, "_start_copy", swap)
+    monkeypatch.setattr(engine_module.tempfile, "mkstemp", record_creation)
+    result = engine.execute(plan)
+    assert result.status == "failed" and not result.copied_files and not result.deleted_files
+    assert not stage_calls and list(parent.iterdir()) == [parent / "independent.md"]
+    assert (parent / "independent.md").read_bytes() == b"keep" and not list(original_parent.iterdir())
+
+
+@pytest.mark.parametrize("replace_root", [False, True])
+def test_swapped_parent_after_staging_preserves_both_directories(mirror, monkeypatch, replace_root):
+    engine, source, target = mirror
+    parent = target if replace_root else target / "nested"
+    parent.mkdir(exist_ok=True)
+    relative = "note.md" if replace_root else "nested/note.md"
+    put(source, relative, b"reviewed source")
+    put(target, relative, b"reviewed old note")
+    put(parent, "old.md", b"held until copies finish")
+    plan = analyze(engine, source, target)
+    moved = parent.with_name(parent.name + "-original")
+    commit = engine._verify_commit_copy
+    substitute = {}
+
+    def swap(plan, pending, *args, **kwargs):
+        parent.rename(moved)
+        parent.mkdir()
+        temp_name = Path(pending.temp_path).name
+        put(parent, temp_name, b"independent temporary file")
+        put(parent, "note.md", b"independent note")
+        substitute.update({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in parent.iterdir()})
+        return commit(plan, pending, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_verify_commit_copy", swap)
+    result = engine.execute(plan)
+    assert result.status == "failed" and not result.copied_files and not result.deleted_files
+    assert substitute == {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in parent.iterdir()}
+    assert (moved / "note.md").read_bytes() == b"reviewed old note"
+    assert (moved / "old.md").read_bytes() == b"held until copies finish"
+    assert [p.read_bytes() for p in moved.glob(".obmanage-*.tmp")] == [b"reviewed source"]
+
+
+def test_replaced_verified_stage_is_neither_published_nor_unlinked(mirror, monkeypatch):
+    engine, source, target = mirror
+    put(source, "note.md", b"approved")
+    put(target, "note.md", b"original")
+    put(target, "obsolete.md", b"hold")
+    plan = analyze(engine, source, target)
+    verify = engine_module._verify_reviewed_target
+    moved = target.parent / "original-stage"
+
+    def replace_stage(*args, **kwargs):
+        verify(*args, **kwargs)
+        stages = list(target.glob(".obmanage-*.tmp"))
+        if stages and not moved.exists():
+            stamp = stages[0].stat()
+            stages[0].rename(moved)
+            stages[0].write_bytes(b"new data")
+            os.utime(stages[0], ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    monkeypatch.setattr(engine_module, "_verify_reviewed_target", replace_stage)
+    result = engine.execute(plan)
+    assert result.status == "failed" and not result.copied_files and not result.deleted_files
+    assert (target / "note.md").read_bytes() == b"original" and (target / "obsolete.md").read_bytes() == b"hold"
+    assert moved.read_bytes() == b"approved"
+    assert [p.read_bytes() for p in target.glob(".obmanage-*.tmp")] == [b"new data"]
 
 
 def require_rejected(operation):
@@ -1786,13 +1876,14 @@ def test_change_after_last_deletion_is_not_reported_as_success(mirror, changed_s
 def register_crash_temp(engine, source, target, temp, *, mismatched_identity=False):
     """Simulate the exact durable registration left behind by a killed process."""
     plan = analyze(engine, source, target)
-    assert plan.can_execute, plan.errors
     recorded_identity = paths_module.identity(paths_module.snapshot(temp))
     if mismatched_identity:
         recorded_identity = (*recorded_identity[:-1], -1)
     store = BaselineStore(engine.state_dir)
     try:
-        store.register_temp(plan.pair_id, paths_module.native(temp), recorded_identity)
+        data = temp.read_bytes()
+        expected = engine_module._stage_expectation(plan, str(temp), len(data), hashlib.sha256(data).hexdigest())
+        store.register_temp(plan.pair_id, paths_module.native(temp), recorded_identity, expectation=expected)
     finally:
         store.close()
 

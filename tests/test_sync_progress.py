@@ -106,21 +106,46 @@ def test_eta_depends_on_recent_bytes_and_resets_for_a_new_scope():
     assert rate.estimate(replace(event, work_total=None, last_activity=14)) is None
 
 
+def test_unchanged_counter_snapshots_preserve_new_paths_and_observe_cross_thread_increments():
+    from obmanage.scanning.metrics import ScanMetrics
+    from obmanage.sync_progress import SyncActivity
+
+    events = []
+    metrics = ScanMetrics()
+    metrics.add("source_hash_bytes", 29)
+    activity = SyncActivity(events.append, metrics, deep=False)
+    for name in ("first", "next"):
+        activity.report(Progress("compare", relative_path=name))
+    assert events[0].relative_path != events[1].relative_path and events[0].activity is events[1].activity
+    reader = Thread(target=lambda: metrics.add("source_hash_bytes", 7))
+    reader.start()
+    reader.join()
+    activity.report(Progress("cancelled"))
+    assert events[0].activity.source_bytes == 0 and events[-1].activity.source_bytes == 7
+
+
 def test_busy_gui_coalesces_to_one_latest_snapshot_including_terminal_state():
+    from obmanage.scanning.metrics import ScanMetrics
+
     app = QApplication.instance() or QApplication([])
     worker = FeatureWorker(lambda *_: None)
     seen = []
+    metrics = ScanMetrics(detail_phases=frozenset({"gui_progress"}))
     worker.progress.connect(lambda event: seen.append((event, QThread.currentThread())))
     def produce():
-        for i in range(2500):
-            worker._progress(Progress("compare", relative_path=str(i), stage=SyncStage.COMPARE, activity=SyncCounts()))
-        worker._progress(Progress("cancelled", stage=SyncStage.FINALIZE, activity=SyncCounts()))
+        with metrics.activate():
+            for i in range(2500):
+                worker._progress(Progress("compare", relative_path=str(i), stage=SyncStage.COMPARE, activity=SyncCounts()))
+            worker._progress(Progress("cancelled", stage=SyncStage.FINALIZE, activity=SyncCounts()))
     thread = Thread(target=produce)
     thread.start()
     thread.join()
     assert not seen
     app.processEvents()
     assert len(seen) == 1 and seen[0][0].phase == "cancelled" and seen[0][1] == app.thread()
+    result = metrics.report()
+    assert result["counts"] == {"gui_offered": 2501, "gui_merged": 2500, "gui_delivered": 1}
+    assert result["seconds"]["gui_offer"] >= 0 and result["seconds"]["gui_delivery"] >= 0
     worker.deleteLater()
 
 

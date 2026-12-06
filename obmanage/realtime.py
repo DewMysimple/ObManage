@@ -9,8 +9,8 @@ from dataclasses import dataclass, field
 from itertools import chain
 
 from .engine import (SYNC_MODE_MIRROR, SYNC_MODE_NO_VIDEO, SyncEngine, _cancelled, _hash_file,
-                     _key, _mutate_target_file, _profile_pair_id, _protected_directory_keys,
-                     _RESERVED_DIRECTORY_PREFIXES, _scan, _WINDOWS_DELETE_READONLY_ERRORS)
+                     _key, _mutate_target_file, _preview_stages, _profile_pair_id, _protected_directory_keys,
+                     _RESERVED_DIRECTORY_PREFIXES, _scan, _stage_bound, _stage_name, _WINDOWS_DELETE_READONLY_ERRORS)
 from .file_types import is_video_filename
 from .management.recovery import require_recovery_clear
 from .models import PlanItem, Progress, SyncCancelled, SyncError, SyncPlan, SyncResult
@@ -533,17 +533,24 @@ def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
         protected.update(_key(n) for n in scope.required_parents if not scope.owns(n))
     expected = {_key(n): state for n, state in dst.items()}
     # A crashed staging file is recoverable only through the engine's exact ownership record.
-    owned = dict(cache.temps(plan.pair_id))
+    registrations = _preview_stages(plan, cache)
     staged = []
-    for path, ident in owned.items():
-        try:
-            name = os.path.relpath(canonical(path), target).replace("\\", "/")
-        except ValueError:
-            continue
-        n = targets.get(path_key(name))
-        if (n and path_key(n) not in sources and identity(dst[n]) == ident
-                and os.path.basename(path).startswith(".obmanage-") and path.endswith(".tmp")):
-            staged.append(PlanItem("delete", n))
+    stage_issues = {}
+    for name, state in dst.items():
+        if state["kind"] == "file" and _stage_name(name):
+            path = canonical(os.path.join(target, name))
+            record = registrations.get(_key(path))
+            if (path_key(name) in sources or not _stage_bound(plan, path, state, record)
+                    or _digest(target, name, state, cancel) != record[1]["digest"]):
+                stage_issues[name] = "暂存文件缺少有效的原登记或内容已变化，已保留。请人工检查。"
+            else:
+                staged.append(PlanItem("delete", name))
+    for name, state in src.items():
+        if state["kind"] == "file" and _stage_name(name):
+            stage_issues[name] = "来源中有可能属于中断任务的暂存文件，请人工检查。"
+    if stage_issues:
+        out.issues.update(stage_issues)
+        return
     changes = _compare(source, target, src, dst, sources, targets, before, protected,
                        {path_key(i.relative_path) for i in staged}, reuse_except, store, token, out, cancel)
 
@@ -612,8 +619,12 @@ def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
             else:
                 if actual is not None:
                     dst[plan.context["target_names"][_key(n)]] = actual
+                parent = n.rpartition("/")[0]
+                parent_state = (expected.get(_key(parent)) or store.target_directory(token, parent)
+                                if parent else roots["target_root"])
                 state = engine.copy_observed_file(plan, item, cache, cancel, progress, out.copies,
-                                                  lambda: guard(item, publishing=True), changes.source_hashes[k])
+                                                  lambda: guard(item, publishing=True), changes.source_hashes[k],
+                                                  parent_state=parent_state)
                 digest = changes.source_hashes[k]
             expected[_key(n)] = state
             with store.db:
@@ -626,7 +637,7 @@ def _apply_changes(engine, store, cache, token, roots, mode, src, dst, excluded,
 
     if staged and not out.issues:
         remaining = engine._recover_temps(plan, cache, staged, expected, out.copies, cancel, progress,
-                                          list(owned.items()))
+                                          cache.temps(plan.pair_id))
         for item in remaining:
             out.issues[item.relative_path] = "暂存文件在核对期间发生变化，已保留。"
     if not changes.removals:

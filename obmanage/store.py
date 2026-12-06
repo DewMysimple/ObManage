@@ -31,6 +31,11 @@ class BaselineStore:
                 CREATE TABLE IF NOT EXISTS owned_temps (
                     path TEXT PRIMARY KEY, pair_id TEXT NOT NULL, identity TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS temp_checks (
+                    path TEXT PRIMARY KEY, expectation TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS forget_temp_check AFTER DELETE ON owned_temps
+                BEGIN DELETE FROM temp_checks WHERE path=OLD.path; END;
             """)
             with phase("sqlite_commit"):
                 self.connection.commit()
@@ -157,12 +162,23 @@ class BaselineStore:
         self._paths_by_pair[reverse] = {}
 
     @measured("sqlite_register_temp", calls=True)
-    def register_temp(self, pair_id: str, path: str, identity: tuple) -> None:
-        self.connection.execute("INSERT INTO owned_temps VALUES (?, ?, ?)",
-                                (path, pair_id, json.dumps(identity)))
-        with phase("sqlite_commit"):
-            self.connection.commit()
-        count("sqlite_commits")
+    def register_temp(self, pair_id: str, path: str, identity: tuple, *, expectation=None) -> None:
+        with self._write_transaction():
+            self.connection.execute("INSERT INTO owned_temps VALUES (?, ?, ?)",
+                                    (path, pair_id, json.dumps(identity)))
+            if expectation is not None:
+                self.connection.execute("INSERT INTO temp_checks VALUES (?, ?)", (path, json.dumps(expectation)))
+
+    def stage_records(self, pair_id):
+        rows = self.connection.execute(
+            "SELECT path, identity, expectation FROM owned_temps LEFT JOIN temp_checks USING(path) WHERE pair_id=?",
+            (pair_id,))
+        return [(path, tuple(json.loads(ident)), json.loads(check) if check else None) for path, ident, check in rows]
+
+    def forget_absent_temp(self, pair_id, path, ident):
+        with self._write_transaction():
+            self.connection.execute("DELETE FROM owned_temps WHERE pair_id=? AND path=? AND identity=?",
+                                    (pair_id, path, json.dumps(ident)))
 
     @measured("sqlite_unregister_temp", calls=True)
     def unregister_temp(self, path: str) -> None:

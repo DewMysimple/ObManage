@@ -945,3 +945,191 @@ def test_parallel_preview_reopens_broken_grant_and_joins_workers(tmp_path, track
         assert (src / "01.md").read_bytes() == b"same"
     finally:
         engine.content_cache.close()
+
+
+@pytest.mark.parametrize("suffix", ["md", "bin"])
+@pytest.mark.parametrize("change", ["same_size", "replace", "rename_back"])
+def test_changed_nonoperation_file_invalidates_outstanding_destructive_plan(tmp_path, tracked_disk, suffix, change):
+    disk, _ = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=True)
+    name = "untouched." + suffix
+    original = b"A" * 131072
+    for root in (src, dst):
+        (root / name).write_bytes(original)
+    try:
+        assert run_sync(engine, req, Event(), None).can_execute
+        engine.content_cache.close()
+        (src / "add.md").write_bytes(b"new")
+        (dst / "delete.md").write_bytes(b"keep")
+        plan = run_sync(engine, req, Event(), None)
+        row = next(i for i in plan.items if i.relative_path == name)
+        assert row.action == ("baseline" if suffix == "bin" else "skip")
+        path = disk / name
+        before = path.stat()
+        changed = b"B" + original[1:]
+        if change == "replace":
+            swapped = disk / "replacement"
+            swapped.write_bytes(changed)
+            os.replace(swapped, path)
+        elif change == "rename_back":
+            moved = path.rename(disk / "moved")
+            moved.write_bytes(changed)
+            moved.rename(path)
+        else:
+            path.write_bytes(changed)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None)
+        assert result.status == "failed" and result.preflight_failed
+        assert (dst / "delete.md").read_bytes() == b"keep" and not (dst / "add.md").exists()
+        assert path.read_bytes() == changed
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("future", ["update", "delete"])
+def test_offline_retained_asset_requires_new_bytes_for_future_destruction(tmp_path, tracked_disk, future):
+    disk, reads = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path)
+    req = replace(req, reuse_attachments=True)
+    original = b"A" * 131072
+    for root in (src, dst):
+        (root / "asset.bin").write_bytes(original)
+        (root / "keep.md").write_bytes(b"keep")
+    try:
+        assert run_sync(engine, req, Event(), None).can_execute
+        engine.content_cache.close()
+
+        asset = disk / "asset.bin"
+        edit_preserving_times(asset, b"B" + original[1:])
+        no_change = run_sync(engine, req, Event(), None)
+        row = next(i for i in no_change.items if i.relative_path == "asset.bin")
+        assert row.action == "baseline" and row.target_check == "retained_attachment"
+        assert "asset.bin" not in no_change.context["target_proofs"]
+        if future == "update":
+            (src / "asset.bin").write_bytes(b"source replacement")
+        else:
+            (src / "asset.bin").unlink()
+        reads.clear()
+        plan = run_sync(engine, req, Event(), None)
+        assert next(i.action for i in plan.items if i.relative_path == "asset.bin") == future
+        assert asset in reads
+        edit_preserving_times(asset, b"C" + original[1:])
+        stopped = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None)
+        assert stopped.status == "failed" and not (stopped.copied_files or stopped.deleted_files)
+        assert asset.read_bytes() == b"C" + original[1:]
+    finally:
+        engine.content_cache.close()
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("interruption", ["none", "new_generation", "unreadable_journal", "replaced_grant"])
+def test_cold_strict_version_is_bound_to_the_original_live_grant(
+        tmp_path, monkeypatch, tracked_disk, reverse, interruption):
+    from obmanage import content_evidence
+    from obmanage.models import EvidenceKind
+
+    _, reads = tracked_disk
+    engine, req, src, dst = endpoints(tmp_path, reverse=reverse)
+    req = replace(req, reuse_attachments=True)
+    monkeypatch.setattr(mirror, "_HISTORY_READ_FILES", 0)
+    name = "reviewed.bin"
+    strong = dst if reverse else src
+    side = "target" if reverse else "source"
+    for root in (src, dst):
+        (root / name).write_bytes(b"same")
+        # Trigger the real NTFS session policy with just one history candidate.
+        for i in range(1023):
+            (root / str(i)).mkdir()
+    try:
+        assert run_sync(engine, req, Event(), None).counts["skip"] == 1
+        engine.content_cache.close()
+        (src / "new.md").write_bytes(b"new")
+        (dst / "extra.md").write_bytes(b"keep")
+        version = mirror.file_version
+        observations = []
+        def inspect(path, state, volume):
+            value = version(path, state, volume)
+            if Path(path) == strong / name:
+                observations.append(value)
+                if interruption == "replaced_grant" and len(observations) == 1:
+                    obs = next(o for key, o in engine.content_cache._observers.items() if key[0] == str(strong))
+                    old = obs.leases[name]
+                    obs.release_file(name)
+                    edit_preserving_times(strong / name, b"edit")
+                    assert obs.watch_file(name, path) is not old
+            return value
+        monkeypatch.setattr(mirror, "file_version", inspect)
+        plan = run_sync(engine, req, Event(), None)
+        assert plan.can_execute and len(observations) == 1 and observations[0]
+        row = next(item for item in plan.items if item.relative_path == name)
+        proof = plan.context[side + "_proofs"].get(name)
+        if interruption == "replaced_grant":
+            assert proof is None and getattr(row, side + "_check") == EvidenceKind.HINT
+        else:
+            assert proof.version == observations[0] and getattr(row, side + "_check") == EvidenceKind.VERSION
+        if interruption in ("new_generation", "unreadable_journal"):
+            generation = content_evidence.journal_generation(str(strong))
+            monkeypatch.setattr(content_evidence, "_journal_id", lambda _: (
+                generation + 1 if interruption == "new_generation" else None))
+        reads.clear()
+        result = run_sync(engine, replace(req, intent=SyncIntent.MANUAL, reviewed_plan=plan), Event(), None)
+        if interruption == "replaced_grant":
+            assert result.preflight_failed and not result.copied_files and not result.deleted_files
+            assert (strong / name).read_bytes() == b"edit" and (dst / "extra.md").exists()
+            assert not (dst / "new.md").exists()
+        else:
+            assert result.status == "success", result.errors
+            if interruption == "none":
+                assert len(observations) == 1 and strong / name not in reads
+            else:
+                assert strong / name in reads
+                obs = plan.context["content_observers"][side]
+                current = obs.evidence(name, snapshot(strong / name))
+                assert current is None or current.version != observations[0]
+    finally:
+        engine.content_cache.close()
+
+
+@pytest.mark.parametrize("change", ["before_open", "at_open", "after_read", "none"])
+def test_prefetch_keeps_the_leaf_handle_and_end_checks(tmp_path, monkeypatch, change):
+    from obmanage import reading
+    path = tmp_path / "note.md"
+    path.write_bytes(b"old")
+    state = snapshot(path)
+    observations = {"scope": 0, "end": 0}
+    def observed(label):
+        def record(leaf):
+            value = snapshot(leaf)
+            if os.path.normcase(str(leaf)) == os.path.normcase(str(path)):
+                observations[label] += 1
+            return value
+        return record
+    monkeypatch.setattr(reading, "snapshot", observed("scope"))
+    monkeypatch.setattr(mirror, "snapshot", observed("end"))
+    def modify():
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"new")
+        os.replace(replacement, path)
+    if change == "before_open":
+        modify()
+    elif change == "at_open":
+        original = mirror.open_reviewed_file
+        def replace_before_handle(*args, **kwargs):
+            modify()
+            return original(*args, **kwargs)
+        monkeypatch.setattr(mirror, "open_reviewed_file", replace_before_handle)
+    elif change == "after_read":
+        original = mirror._require_state
+        def replace_after_close(*args, **kwargs):
+            modify()
+            return original(*args, **kwargs)
+        monkeypatch.setattr(mirror, "_require_state", replace_after_close)
+    def read():
+        return mirror._hash_file(str(path), state, Event(), None, path.name, read_scope=reading.ReadScope(str(tmp_path)))
+    if change == "none":
+        assert read() == hashlib.sha256(b"old").hexdigest()
+        assert observations == {"scope": 1, "end": 1}
+    else:
+        with pytest.raises(mirror.FileChanged):
+            read()
+        assert path.read_bytes() == b"new"

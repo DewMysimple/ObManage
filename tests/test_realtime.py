@@ -411,7 +411,11 @@ def test_owned_interrupted_stage_recovered_unregistered_lookalike_preserved(pair
     stage = pair.dst / ".obmanage-interrupted.tmp"
     stage.write_bytes(b"incomplete")
     with closing(RealtimeStore(pair.state)) as store:
-        LiveCopyRecords(store, pair.token, str(pair.dst)).register_temp("", native(stage), identity(snapshot(stage)))
+        from obmanage.engine import _stage_expectation
+        plan = live.SyncPlan(str(pair.src), str(pair.dst), context=live.validate_roots(str(pair.src), str(pair.dst)))
+        expected = _stage_expectation(plan, str(stage), 10, hashlib.sha256(b"incomplete").hexdigest())
+        LiveCopyRecords(store, pair.token, str(pair.dst)).register_temp("", native(stage), identity(snapshot(stage)),
+                                                                      expectation=expected)
     assert not pair.run().issues
     assert not stage.exists()
     stage.write_bytes(b"not ours")
