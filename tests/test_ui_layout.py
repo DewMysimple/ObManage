@@ -304,6 +304,7 @@ def test_every_management_page_fits_width_and_bottom_actions_are_reachable(
             ),
             "create_vault": (
                 window.pages["create_vault"].create_button,
+                window.pages["create_vault"].open_after,
                 window.pages["create_vault"].edit_preset,
             ),
             "trash_cleanup": (window.pages["trash_cleanup"].clear_button,),

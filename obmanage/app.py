@@ -205,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", default=AppSettings.target)
     parser.add_argument("--deep", action="store_true", help="分析时完整校验文件内容")
     parser.add_argument("--smoke-test", type=Path, metavar="PNG", help=argparse.SUPPRESS)
+    parser.add_argument("--finish-vault-registrations", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.preview:
         _connect_preview_output()
@@ -216,10 +217,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         state_dir = Path(validate_state_separation(state_dir, roots))
     except (OSError, SyncError, ValueError) as exc:
-        _report_startup_rejection(str(exc), gui=not args.preview)
+        _report_startup_rejection(str(exc), gui=not (args.preview or args.finish_vault_registrations))
         if temporary_state:
             temporary_state.cleanup()
         return 2
+    if args.finish_vault_registrations:
+        from PySide6.QtCore import QLockFile
+        from .management.vault_registration import finish_pending
+        if not state_dir.is_dir():
+            return 2
+        worker_lock = QLockFile(str(state_dir / "vault-registration-worker.lock"))
+        worker_lock.setStaleLockTime(0)
+        finish_pending(state_dir, worker_lock)
+        return 0
     setup_logging(state_dir)
     logging.info("ObManage starting; frozen=%s; preview=%s; smoke=%s", getattr(sys, "frozen", False), args.preview, bool(args.smoke_test))
     if args.preview:
@@ -298,6 +308,11 @@ def main(argv: list[str] | None = None) -> int:
             focus_main_window(window)
 
     focus_server = create_instance_focus_server(state_dir, focus_window)
+    from .management.vault_registration import resume_pending
+    try:
+        resume_pending(state_dir)
+    except Exception:
+        logging.exception("无法恢复待登记的新仓库")
     logging.info("Creating main window")
     window = MainWindow(state_dir)
     window_holder[0] = window

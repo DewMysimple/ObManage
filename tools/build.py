@@ -68,6 +68,7 @@ def main() -> None:
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
         "--name", "ObManage", "--manifest", str(ROOT / "windows.manifest"),
         "--icon", str(ROOT / "assets" / "obmanage.ico"),
+        "--add-data", f"{ROOT / 'obmanage/management/ObsidianFolderPicker.cs'}:obmanage/management",
         "--exclude-module", "PySide6.QtWebEngineCore", "--exclude-module", "PySide6.QtWebEngineWidgets",
         "--exclude-module", "PySide6.QtQml", "--exclude-module", "PySide6.QtQuick",
         "--exclude-module", "tkinter", "--workpath", str(work_path),

@@ -86,6 +86,10 @@ def _publish(stage: str, target: str) -> None:
 
 
 def create_vault(request: NewVaultRequest, state_dir: str | Path, cancel=None, progress=None) -> str:
+    return publish_vault(request, state_dir, cancel, progress).path
+
+
+def publish_vault(request: NewVaultRequest, state_dir: str | Path, cancel=None, progress=None) -> DirectoryBinding:
     destination = request.destination()
     source = str(source_root(request.source)) if request.source else ""
     if source and not Path(source).is_absolute():
@@ -176,6 +180,8 @@ def create_vault(request: NewVaultRequest, state_dir: str | Path, cancel=None, p
                 verified = _scan_tree(stage, cancel)
                 if verified.root_snapshot.identity != stage_id or verified.manifest() != manifest:
                     raise SyncError("新仓库暂存内容与初始配置不一致。")
+                vault_id = (next(item.snapshot.identity for item in verified.entries if item.relative_path == prefix)
+                            if prefix else stage_id)
                 require_recovery_clear(state_dir)
             if not all(binding.matches() for binding in bindings) or identity(snapshot(stage)) != stage_id:
                 raise SyncError("目录或磁盘在新建期间已改变。")
@@ -190,4 +196,5 @@ def create_vault(request: NewVaultRequest, state_dir: str | Path, cancel=None, p
                     raise SyncError(f"暂存位置已改变，保留本轮暂存目录：{stage}")
                 _remove_owned_tree(stage, manifest, stage_id, "新仓库暂存目录",
                                    allow_subset=True, allow_incomplete_files=not copies_complete)
-    return canonical(vault_path)
+    published = canonical(vault_path)
+    return DirectoryBinding(published, published, vault_id, anchor.volume)

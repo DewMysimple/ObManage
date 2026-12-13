@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton
 
 from ..management.comsync import source_root
 from ..management.comsync_targets import DirectoryBinding
-from ..management.create_vault import NewVaultRequest, create_vault
+from ..management.create_vault import NewVaultRequest
+from ..management.vault_registration import create_and_register, pending_entries
 from ..models import SyncError
 from .common import FeaturePage, panel
 
@@ -37,6 +39,10 @@ class CreateVaultPage(FeaturePage):
         super().__init__("新建仓库", "在总仓库或子文件夹中创建仓库，并配置初始组件。")
         self.state_dir = state_dir
         self.comsync = comsync
+        self._pending_path = ""
+        self._registration_timer = QTimer(self)
+        self._registration_timer.setInterval(2000)
+        self._registration_timer.timeout.connect(self._check_registration)
         root = settings.get("root")
         self._custom_root = root if isinstance(root, str) else ""
 
@@ -48,6 +54,10 @@ class CreateVaultPage(FeaturePage):
         self.create_button.setObjectName("Primary")
         row.addWidget(self.create_button)
         _, self.destination_edit = _field(main, "完整路径", read_only=True)
+        self.open_after = QCheckBox("创建后用 Obsidian 打开新仓库")
+        self.open_after.setObjectName("new_vault_open_after")
+        self.open_after.setChecked(settings.get("open_after") is True)
+        main.addWidget(self.open_after)
 
         _, location = panel(self.body)
         row, self.root_edit = _field(location, "总仓库位置", read_only=True)
@@ -84,6 +94,7 @@ class CreateVaultPage(FeaturePage):
         self.browse_subfolder.clicked.connect(self._choose_subfolder)
         self.create_button.clicked.connect(self.start_creation)
         self.name_edit.returnPressed.connect(self.start_creation)
+        self.open_after.toggled.connect(self.settings_changed)
         self.edit_preset.clicked.connect(self.edit_preset_requested)
         comsync.settings_changed.connect(self._load_preset)
         self._inputs_changed()
@@ -135,7 +146,33 @@ class CreateVaultPage(FeaturePage):
 
     def settings_payload(self):
         return {"root": self._custom_root, "subfolder": self.subfolder_edit.text(),
-                "subfolder_root": self.root_edit.text()}
+                "subfolder_root": self.root_edit.text(), "open_after": self.open_after.isChecked()}
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._check_registration()
+
+    def _check_registration(self):
+        if self._task_active or self.name_edit.text() or not self.isVisible():
+            return
+        try:
+            pending = pending_entries(self.state_dir)
+        except (sqlite3.Error, OSError, ValueError, SyncError) as exc:
+            self.set_status(f"无法读取 Obsidian 待登记记录。{exc}", "warning")
+            return
+        if self._pending_path and self._pending_path not in pending:
+            self.set_status(f"已登记到 Obsidian　{self._pending_path}", "success")
+            self.message_logged.emit(self.status_label.text())
+            self._pending_path = ""
+        if not pending:
+            self._registration_timer.stop()
+            return
+        if self._pending_path not in pending:
+            self._pending_path = next(iter(pending))
+            self.set_status(f"Obsidian 退出后将自动登记　{self._pending_path}")
+        if error := pending[self._pending_path]:
+            self.set_status(f"待登记仓库　{self._pending_path}\n{error}", "warning")
+        self._registration_timer.start()
 
     def repository_paths(self):
         return (self.root_edit.text(),)
@@ -159,7 +196,7 @@ class CreateVaultPage(FeaturePage):
 
     def refresh_actions(self):
         available = not (self._global_busy or self._task_active)
-        for widget in (self.name_edit, self.subfolder_edit, self.browse_root, self.reset_root, self.edit_preset):
+        for widget in (self.name_edit, self.subfolder_edit, self.browse_root, self.reset_root, self.edit_preset, self.open_after):
             widget.setEnabled(available)
         self.browse_subfolder.setEnabled(available and bool(self.root_edit.text()))
         blocked = self._external_recovery_pending
@@ -168,13 +205,17 @@ class CreateVaultPage(FeaturePage):
 
     def start_creation(self):
         if self.create_button.isEnabled():
-            self.start_task("新建仓库", partial(create_vault, self._request(), self.state_dir))
+            self.start_task("新建仓库", partial(create_and_register, self._request(), self.state_dir,
+                                                open_after=self.open_after.isChecked()))
 
     def task_finished(self, status, payload):
         super().task_finished(status, payload)
         if status == "ok":
             self.name_edit.clear()
-            self.set_status(f"已新建仓库　{payload}", "success")
+            self.set_status(f"已新建仓库　{payload.path}\n{payload.registration}", "warning" if payload.warning else "success")
+            if payload.pending:
+                self._pending_path = payload.path
+                self._registration_timer.start()
             self.message_logged.emit(self.status_label.text())
             self.name_edit.setFocus()
         elif status == "cancelled":

@@ -207,7 +207,8 @@ def test_shell_registers_nine_pages_with_mirror_first(application, tmp_path):
         dispose(application, window)
 
 
-def test_new_vault_from_live_preset_needs_only_a_name_and_one_click(application, tmp_path):
+def test_new_vault_from_live_preset_needs_only_a_name_and_one_click(application, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
     collection, source, state = [tmp_path / n for n in ("collection", "template", "state")]
     (source / ".obsidian").mkdir(parents=True)
     (source / ".obsidian/app.json").write_bytes(b'{"theme":"custom"}')
@@ -221,6 +222,7 @@ def test_new_vault_from_live_preset_needs_only_a_name_and_one_click(application,
         window.navigation_buttons["create_vault"].click()
         assert page.source_edit.text() == str(source) and ".obsidian" in page.component_label.text()
         assert page.root_edit.text() == str(collection)
+        assert not page.open_after.isChecked()
         assert not page.create_button.isEnabled()
         page.name_edit.setText("资料库")
         assert page.destination_edit.text() == str(collection / "资料库")
@@ -230,6 +232,7 @@ def test_new_vault_from_live_preset_needs_only_a_name_and_one_click(application,
         assert not page.create_button.isEnabled()
         wait_until(application, lambda: not window.busy)
         assert "已新建" in page.status_label.text()
+        assert "已登记" in page.status_label.text()
         assert not page.name_edit.text()
         assert (collection / "资料库/.obsidian/app.json").read_bytes() == b'{"theme":"custom"}'
         assert (source / "欢迎.md").exists() and not (collection / "资料库/欢迎.md").exists()
@@ -246,6 +249,10 @@ def test_new_vault_from_live_preset_needs_only_a_name_and_one_click(application,
 
 
 def test_new_vault_folder_chooser_and_saved_location(application, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    from obmanage.management import obsidian_profile
+    opened = []
+    monkeypatch.setattr(obsidian_profile, "_open_uri", opened.append)
     state, root = tmp_path / "state", tmp_path / "collection"
     group = root / "group"
     group.mkdir(parents=True)
@@ -265,12 +272,18 @@ def test_new_vault_folder_chooser_and_saved_location(application, tmp_path, monk
         page.name_edit.returnPressed.emit()
         wait_until(application, lambda: not window.busy)
         assert (group / "one/.obsidian/app.json").is_file()
+        assert not opened
         page.subfolder_edit.setText("new/team")
         page.name_edit.setText("two")
+        page.open_after.setChecked(True)
         assert window._persist()
         page.create_button.click()
+        assert not page.open_after.isEnabled()
         wait_until(application, lambda: not window.busy)
         assert (root / "new/team/two/File/Note").is_dir()
+        registrations = json.loads((tmp_path / "roaming/obsidian/obsidian.json").read_bytes())["vaults"]
+        new_id, = (key for key, value in registrations.items() if value["path"] == str(root / "new/team/two"))
+        assert opened == ["obsidian://open?vault=" + new_id]
     finally:
         dispose(application, window)
     reopened = MainWindow(state)
@@ -278,6 +291,9 @@ def test_new_vault_folder_chooser_and_saved_location(application, tmp_path, monk
         page = reopened.pages["create_vault"]
         assert page.root_edit.text() == str(root) and page.subfolder_edit.text() == "new/team"
         assert not page.name_edit.text()
+        assert page.open_after.isChecked()
+        page.open_after.setChecked(False)
+        assert reopened._persist()
         page.reset_root.click()
         assert not page.subfolder_edit.text() and page.root_edit.text() == reopened.pages["comsync"].root_picker.value
         page.name_edit.setText("three")
